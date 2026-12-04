@@ -1258,4 +1258,38 @@ SOURCES = [
             HG01578_pbi='HG01578-C-0/HG01578-C-0.hifi_reads.bam.pbi',
         ),
     ),
+    Source(
+        # HPRC release 2 (v2.1) Minigraph-Cactus pangenome on GRCh38: vg giraffe's indexes for
+        # the allele-frequency-filtered graph (d46), as HPRC published them, about 53 GB. HPRC
+        # built them with vg 1.70.0, and vg 1.76 and later refuse this distance index, so map
+        # with vg 1.70.0 (cpg-common/images/vg:1.70.0). For the controlled pangenome-aware
+        # DeepVariant check the Google DeepVariant team asked for (cpg-methods-private).
+        'hprc_v2_1_grch38',
+        src=(
+            'https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/'
+            'minigraph-cactus/v2.1/hprc-v2.1-mc-grch38/'
+        ),
+        dst='hprc/v2.1/hprc-v2.1-mc-grch38',
+        transfer_cmd=curl,
+        files=dict(
+            d46_gbz='hprc-v2.1-mc-grch38.d46.gbz',
+            d46_dist='hprc-v2.1-mc-grch38.d46.dist',
+            d46_min='hprc-v2.1-mc-grch38.d46.shortread.withzip.min',
+            d46_zipcodes='hprc-v2.1-mc-grch38.d46.shortread.zipcodes',
+        ),
+    ),
+    Source(
+        # The Google DeepVariant team's copy of the full HPRC v2.1 GRCh38 graph, with the
+        # syncmer haplotype index that pangenome-aware DeepVariant's friday_subsample reads to
+        # pick the 32 haplotypes closest to a sample (about 25 GB). The index is published only
+        # here. The bucket is public and not requester-pays.
+        'hprc_v2_1_grch38_deepvariant',
+        src='gs://deepvariant/pangenomes/hprc_v2.1',
+        dst='hprc/v2.1/deepvariant',
+        transfer_cmd=gcs_cp_single,
+        files=dict(
+            gbz='hprc-v2.1-mc-grch38.gbz',
+            syncmer_haplotypes='hprc-v2.1-mc-grch38.gbz.syncmer.haplotypes',
+        ),
+    ),
 ]
