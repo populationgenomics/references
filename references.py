@@ -1260,17 +1260,19 @@ SOURCES = [
     ),
     Source(
         # HPRC release 2 (v2.1) Minigraph-Cactus pangenome on GRCh38: vg giraffe's indexes for
-        # the allele-frequency-filtered graph (d46), as HPRC published them, about 53 GB. HPRC
-        # built them with vg 1.70.0, and vg 1.76 and later refuse this distance index, so map
-        # with vg 1.70.0 (cpg-common/images/vg:1.70.0). For the controlled pangenome-aware
-        # DeepVariant check the Google DeepVariant team asked for (cpg-methods-private).
+        # the allele-frequency-filtered graph (d46), as HPRC published them, about 53 GB. From
+        # https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/
+        # minigraph-cactus/v2.1/hprc-v2.1-mc-grch38/, staged in gs://cpg-common-test by
+        # reference_generating_scripts/stage_hprc_v2_1_grch38_d46.py (each copy checked against
+        # HPRC's ETag), because CI's curl copy can't finish files this size. The staged copies are
+        # deleted once main has all four, so `src` may no longer exist. HPRC built them with
+        # vg 1.70.0, and vg 1.76 and later refuse this distance index, so map with vg 1.70.0
+        # (cpg-common/images/vg:1.70.0). For the controlled pangenome-aware DeepVariant check the
+        # Google DeepVariant team asked for (cpg-methods-private).
         'hprc_v2_1_grch38',
-        src=(
-            'https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/'
-            'minigraph-cactus/v2.1/hprc-v2.1-mc-grch38/'
-        ),
+        src='gs://cpg-common-test/references/hprc/v2.1/hprc-v2.1-mc-grch38',
         dst='hprc/v2.1/hprc-v2.1-mc-grch38',
-        transfer_cmd=curl,
+        transfer_cmd=gcs_cp_single,
         files=dict(
             d46_gbz='hprc-v2.1-mc-grch38.d46.gbz',
             d46_dist='hprc-v2.1-mc-grch38.d46.dist',
