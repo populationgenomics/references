@@ -35,6 +35,12 @@ What a record of the files is, and what the archive keeps of it:
   symbols of the records are kept together, sorted and joined by `&`.
 - A record whose REF is not the reference's sequence is counted and left out. No
   allele of a normalised VCF can match it.
+- A record with an N in REF or ALT is counted and left out. The files hold no record
+  for some stretches of bases, among them assembly gaps within genes, and write N for
+  a base of such a stretch: in a deletion that runs into it, and in the
+  substitutions, insertions and deletions at its last base. Where the reference has
+  a base there, REF is not the reference's sequence. Where it has an N as well, the
+  allele lies in a gap, and echtvar would store its N as T.
 - The files hold an insertion or a deletion at every place where it can be written.
   Only the left-aligned record is kept, because echtvar is asked for left-aligned
   alleles. The records of the same change at another place, which can score it
@@ -89,10 +95,13 @@ TOOLS_IMAGE = (
 )
 TOOLS_COMMIT = 'd04908eb457db57985f975e3bf1d9ed3587104ae'
 OUTPUT_DIR = 'references/spliceai/echtvar'
-TERMS = (
-    "Illumina's precomputed SpliceAI scores: these annotations are free for academic and "
-    'not-for-profit use; other use requires a commercial license from Illumina, Inc.'
+# The sentence under which Illumina offers the scores. The case annotation pipeline reads
+# the archive only if the description of every field that it reads ends with this sentence.
+NOTICE = (
+    'These annotations are free for academic and not-for-profit use; other use requires a '
+    'commercial license from Illumina, Inc.'
 )
+TERMS = f"Illumina's precomputed SpliceAI scores. {NOTICE}"
 
 CHROMOSOMES = (*(str(n) for n in range(1, 23)), 'X', 'Y')
 # The four kinds of score, by the abbreviation the files use, in the files' order.
@@ -127,13 +136,21 @@ GIB = 2**30
 SPARE_GIB = 20
 
 _ENTRY = re.compile(
-    r'SpliceAI=([ACGT]+)\|([^\s|;=,&]+)'
+    r'SpliceAI=([ACGTN]+)\|([^\s|;=,&]+)'
     r'\|(-?[01]\.[0-9]{2})\|(-?[01]\.[0-9]{2})\|(-?[01]\.[0-9]{2})\|(-?[01]\.[0-9]{2})'
     r'\|(-?[0-9]{1,2})\|(-?[0-9]{1,2})\|(-?[0-9]{1,2})\|(-?[0-9]{1,2})'
 )
 # What bcftools 1.21, the tools image's, reports at the end of `norm`.
 _NORM_LINE = re.compile(r'Lines\s+total/split/joined/realigned/removed/skipped:\s*(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)')
-_COUNTS = ('records', 'ref_not_the_reference', 'shifted', 'alleles', 'second_entries', 'with_differing_scores')
+_COUNTS = (
+    'records',
+    'with_n',
+    'ref_not_the_reference',
+    'shifted',
+    'alleles',
+    'second_entries',
+    'with_differing_scores',
+)
 
 
 def fields() -> list[dict[str, Any]]:
@@ -144,7 +161,7 @@ def fields() -> list[dict[str, Any]]:
     rounded to two decimals. The missing values are the ones with which echtvar writes `.` for an allele that the
     archive lacks.
     """
-    note = f"of Illumina's precomputed SpliceAI 1.3 scores (masked, GENCODE v24, GRCh38). {TERMS}"
+    note = f"of Illumina's precomputed SpliceAI 1.3 scores (masked, GENCODE v24, GRCh38). {NOTICE}"
     float_missing, int_missing = 0x7F800001, -(2**31)
     configured: list[dict[str, Any]] = [
         {
@@ -257,8 +274,9 @@ def alleles(
     one record: of each kind the highest score with its distance, of two equal scores the one with the greater
     distance, and the highest score of all. `-0.00`, which the indel file writes for some scores, is 0.00.
 
-    A record whose REF is not the reference's sequence is left out. So is an insertion or a deletion whose alleles
-    end with the same base: it is not left-aligned, and the file holds the left-aligned record of the same change.
+    A record with an N in REF or ALT is left out, and so is a record whose REF is not the reference's sequence. So
+    is an insertion or a deletion whose alleles end with the same base: it is not left-aligned, and the file holds
+    the left-aligned record of the same change.
     `counts` is filled with what was read, left out and written.
 
     Raises:
@@ -305,6 +323,9 @@ def alleles(
         distances = [int(entry.group(i)) for i in range(7, 11)]
         if any(score < 0 or score > 1 for score in scores) or any(abs(d) > MAX_DISTANCE for d in distances):
             raise ValueError(f'{where}: a score outside 0 to 1 or a distance beyond {MAX_DISTANCE}: {info!r}')
+        if 'N' in ref or 'N' in alt:
+            counts['with_n'] += 1
+            continue
         if sequence[position - 1 : position - 1 + len(ref)] != ref.encode():
             counts['ref_not_the_reference'] += 1
             continue
@@ -530,7 +551,7 @@ printf '%s\\n' {' '.join(CHROMOSOMES)} | xargs -P {cpu} -I CHROMOSOME bash -c 'o
     storage = SPARE_GIB + math.ceil(
         (sum(SOURCE_BYTES.values()) + REFERENCE_BYTES + _kept_alleles() * BCF_BYTES_PER_ALLELE) / GIB
     )
-    return Job('Convert SpliceAI 1.3', cpu, storage, 24, command, hours)
+    return Job('Convert SpliceAI 1.3', cpu, storage, 48, command, hours)
 
 
 def encode_job(paths: Paths) -> Job:
