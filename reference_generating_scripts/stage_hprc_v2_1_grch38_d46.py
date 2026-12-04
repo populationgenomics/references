@@ -1,0 +1,197 @@
+r"""Stage HPRC v2.1's GRCh38 giraffe indexes in gs://cpg-common-test, for the hprc_v2_1_grch38 source.
+
+The four files of the allele-frequency-filtered (d46) graph, about 53 GB, from HPRC's public S3 bucket:
+.d46.gbz, .d46.dist, .d46.shortread.withzip.min and .d46.shortread.zipcodes. CI's curl copy loses its
+credentials after about an hour, too soon for files this size (PacBio BAMs, #126), so they are staged
+here and the source copies them bucket to bucket from test to main, as for the 10x reference (#131,
+#132). The hprc_v2_1_grch38_deepvariant source needs no staging: CI copies it from gs://deepvariant.
+
+Run through analysis-runner as the common dataset at test access, from this repo:
+
+    analysis-runner --dataset common --access-level test --output-dir references \
+        --description 'Stage HPRC v2.1 GRCh38 d46 giraffe indexes' \
+        python3 reference_generating_scripts/stage_hprc_v2_1_grch38_d46.py
+
+The files land in output_path('hprc/v2.1/hprc-v2.1-mc-grch38'), that is
+gs://cpg-common-test/references/hprc/v2.1/hprc-v2.1-mc-grch38/. The analysis-runner job only reads the
+files' sizes and ETags, then submits a second batch, 'Stage HPRC v2.1 GRCh38 d46 giraffe indexes', and
+exits; its log links to it. The staging is done when that batch's four 'check' jobs succeed, each
+printing '... matches S3'.
+
+Each file is downloaded with the AWS CLI, without an AWS account, as HPRC documents, and checked
+against S3's size. Batch saves it to the test bucket, and a last job reads the copy back from there and
+recomputes its ETag. HPRC uploaded these files in 8 MiB parts, so the ETag is the md5 of the parts' md5s
+followed by the number of parts.
+
+A file already staged with the S3 size is not downloaded again, but is still checked. So a batch that
+stopped part way can be resubmitted as it is. If a check job fails, the copy is wrong: delete that file
+and resubmit. Otherwise a file with the right size is skipped again and fails its check again.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+import re
+import urllib.parse
+import urllib.request
+from typing import TYPE_CHECKING, BinaryIO, NamedTuple
+
+import cpg_utils
+from cpg_utils import config, hail_batch
+from google.cloud import storage
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from hailtop.batch import Batch
+
+S3_BASE = (
+    'https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/minigraph-cactus/v2.1/'
+    'hprc-v2.1-mc-grch38'
+)
+S3_FILES = (
+    'hprc-v2.1-mc-grch38.d46.gbz',
+    'hprc-v2.1-mc-grch38.d46.dist',
+    'hprc-v2.1-mc-grch38.d46.shortread.withzip.min',
+    'hprc-v2.1-mc-grch38.d46.shortread.zipcodes',
+)
+AWS_CLI_IMAGE_VERSION = '2.36.29-1'
+# The part size HPRC uploaded with: every file's ETag part count is its size over 8 MiB, rounded up.
+PART_SIZE = 8 * 2**20
+# Attached disk over the file size, for the download job.
+STORAGE_OVERHEAD = 1.15
+MULTIPART_ETAG = re.compile(r'([0-9a-f]{32})-([1-9][0-9]*)')
+
+
+class S3Source(NamedTuple):
+    name: str
+    url: str
+    size: int
+    etag: str
+
+
+def parse_multipart_etag(etag: str, size: int) -> str:
+    """The ETag without quotes, after checking it is a multipart ETag with 8 MiB parts."""
+    bare = etag.strip('"')
+    match = MULTIPART_ETAG.fullmatch(bare)
+    if match is None:
+        raise ValueError(f'ETag {etag} is not a multipart ETag (<md5>-<parts>), so the copy cannot be checked')
+    parts = int(match[2])
+    if parts != math.ceil(size / PART_SIZE):
+        raise ValueError(
+            f'ETag {etag} has {parts} parts, but {size} bytes in {PART_SIZE}-byte parts makes '
+            f'{math.ceil(size / PART_SIZE)}, so the copy cannot be checked'
+        )
+    return bare
+
+
+def read_parts(stream: BinaryIO, part_size: int) -> Iterator[bytes]:
+    """The stream in parts of part_size bytes, the last one shorter. Reads may return less than asked."""
+    part = b''
+    while chunk := stream.read(part_size - len(part)):
+        part += chunk
+        if len(part) == part_size:
+            yield part
+            part = b''
+    if part:
+        yield part
+
+
+def multipart_etag(parts: Iterator[bytes]) -> str:
+    """S3's ETag for a file uploaded in these parts: md5 of the parts' md5 digests, then -<number of parts>."""
+    digests = [hashlib.md5(part, usedforsecurity=False).digest() for part in parts]
+    return f'{hashlib.md5(b"".join(digests), usedforsecurity=False).hexdigest()}-{len(digests)}'
+
+
+def s3_source(name: str) -> S3Source:
+    """Size and ETag of an HPRC file, from an S3 HEAD request."""
+    url = f'{S3_BASE}/{name}'
+    request = urllib.request.Request(url, method='HEAD')  # noqa: S310 (a fixed https URL)
+    with urllib.request.urlopen(request) as response:  # noqa: S310
+        size = response.headers.get('Content-Length')
+        etag = response.headers.get('ETag')
+    if size is None or etag is None:
+        raise ValueError(f'no Content-Length or ETag for {url}')
+    return S3Source(name, url, int(size), parse_multipart_etag(etag, int(size)))
+
+
+def get_blob(client: storage.Client, path: str) -> storage.Blob | None:
+    gs_path = cpg_utils.to_path(path)
+    return client.bucket(gs_path.bucket).get_blob(gs_path.blob)
+
+
+def s3_key(url: str) -> str:
+    """s3://<bucket>/<key> for a path-style S3 https URL."""
+    return f's3://{urllib.parse.urlparse(url).path.lstrip("/")}'
+
+
+def download_command(source: S3Source, local: str) -> str:
+    """Download an HPRC file with the AWS CLI and check its size."""
+    return f"""
+set -euo pipefail
+export AWS_RETRY_MODE=adaptive
+export AWS_MAX_ATTEMPTS=10
+aws configure set default.s3.max_concurrent_requests 16
+aws s3 cp --no-sign-request --region us-west-2 --no-progress {s3_key(source.url)} {local}
+size=$(stat -c %s {local})
+if [[ "$size" != "{source.size}" ]]; then
+    echo "{source.name}: downloaded $size bytes, S3 has {source.size}" >&2
+    exit 1
+fi
+echo "{source.name}: downloaded {source.size} bytes"
+"""
+
+
+def check_s3_copy(destination: str, size: int, etag: str) -> None:
+    """Read the copy back from GCS and check its size and recomputed multipart ETag against S3's."""
+    blob = get_blob(storage.Client(), destination)
+    if blob is None:
+        raise ValueError(f'{destination} not found')
+    if blob.size != size:
+        raise ValueError(f'{destination} has {blob.size} bytes, S3 has {size}: delete it and resubmit')
+    with blob.open('rb') as stream:
+        copied = multipart_etag(read_parts(stream, PART_SIZE))
+    if copied != etag:
+        raise ValueError(f'{destination} has ETag {copied}, S3 has {etag}: delete it and resubmit')
+    print(f'{destination}: {size} bytes, ETag {etag} matches S3')
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    return parser.parse_args()
+
+
+def add_s3_jobs(batch: Batch, client: storage.Client, source: S3Source, destination: str) -> None:
+    """Download an HPRC file into the test bucket, unless it is already there, then check the copy."""
+    check_job = batch.new_python_job(name=f'check {source.name} against S3')
+    copied = get_blob(client, destination)
+    if copied is not None and copied.size == source.size:
+        print(f'{destination} is already there with the S3 size; checking it only')
+    else:
+        copy_job = batch.new_bash_job(name=f'download {source.name} ({source.size / 2**30:.1f} GiB)')
+        copy_job.image(config.image_path('aws_cli', AWS_CLI_IMAGE_VERSION))
+        copy_job.spot(is_spot=False)
+        copy_job.cpu(4)
+        copy_job.storage(f'{math.ceil(source.size * STORAGE_OVERHEAD / 2**30)}Gi')
+        copy_job.command(download_command(source, str(copy_job.ofile)))
+        batch.write_output(copy_job.ofile, destination)
+        check_job.depends_on(copy_job)
+    check_job.call(check_s3_copy, destination, source.size, source.etag)
+
+
+def main() -> None:
+    parse_args()
+    prefix = config.output_path('hprc/v2.1/hprc-v2.1-mc-grch38')
+    client = storage.Client()
+    sources = [s3_source(name) for name in S3_FILES]
+
+    batch = hail_batch.get_batch(name='Stage HPRC v2.1 GRCh38 d46 giraffe indexes')
+    for source in sources:
+        add_s3_jobs(batch, client, source, f'{prefix}/{source.name}')
+    batch.run(wait=False)
+
+
+if __name__ == '__main__':
+    main()
