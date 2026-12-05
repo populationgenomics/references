@@ -23,6 +23,15 @@ holds this script, as the archives of AlphaGenome's scores were built:
 
 With --access-level test the archive goes to gs://cpg-common-test/<output-dir>/spliceai1/.
 
+A run converts each chromosome in a job of its own, and a last job encodes the archive
+from the 24 BCFs. A job that fails stops no other job. Each chromosome's files are kept in
+the dataset's temporary bucket, in a folder named after the commit of the launch, and a
+marker is written there once all of them have arrived. A launch starts no job for a
+chromosome whose marker it finds. So a run that failed is launched again from the same
+commit, with the same command, and converts only the chromosomes that are missing.
+`--run` names the folder otherwise. A later commit that leaves the conversion as it was
+is launched with `--run <the earlier commit>` and finds the chromosomes of that launch.
+
 What a record of the files is, and what the archive keeps of it:
 
 - A record is `CHROM POS . REF ALT . . SpliceAI=ALLELE|SYMBOL|DS_AG|DS_AL|DS_DG|DS_DL|
@@ -95,6 +104,8 @@ TOOLS_IMAGE = (
 )
 TOOLS_COMMIT = 'd04908eb457db57985f975e3bf1d9ed3587104ae'
 OUTPUT_DIR = 'references/spliceai/echtvar'
+# Where the converted chromosomes of a run are kept, in the dataset's temporary bucket.
+KEPT_FOLDER = 'spliceai1_echtvar/converted'
 # The sentence under which Illumina offers the scores. The case annotation pipeline reads
 # the archive only if the description of every field that it reads ends with this sentence.
 NOTICE = (
@@ -117,21 +128,32 @@ SAMPLE_EVERY = 5000
 # both read on 4 December 2026.
 SOURCE_BYTES = {'snv': 28_603_380_090, 'indel': 68_811_283_171}
 SOURCE_RECORDS = {'snv': 3_433_242_748, 'indel': 9_155_487_348}
-LARGEST_CHROMOSOME_RECORDS = 304_598_953 + 812_295_052  # chr1
+LARGEST_CHROMOSOME_RECORDS = {'snv': 304_598_953, 'indel': 812_295_052}  # chr1
 REFERENCE_BYTES = 3_249_912_778
 # Measured on the first million records of each file (chr1:69,091-1,463,797), which
 # gave 1,670,983 alleles: 983,002 and 695,381 before the 7,400 whose REF is not the
 # reference; a BCF of 10.6 bytes an allele and an archive of 4.05. The sizes below are
-# rounded up from that. Whole chromosomes were not measured.
+# rounded up from that. All of chr21 gave 94,931,113 alleles of 125,402,167 records,
+# in a BCF of 9.9 bytes an allele.
 KEPT_SHARE = {'snv': 0.98, 'indel': 0.69}
 BCF_BYTES_PER_ALLELE = 12.0
 ARCHIVE_BYTES_PER_ALLELE = 5.0
-# One chromosome's conversion read 182,000 records a second on a laptop (Apple M4 Max).
-# A core of a cloud VM is assumed, not measured, to do half of that.
-CONVERT_RECORDS_PER_SECOND = 90_000
+# Converting all of chr21 took 10.3 minutes on a laptop (Apple M4 Max), with the files
+# read from the bucket: 204,000 records a second. Python used one core for all of that
+# time and the three bcftools 0.3 of a core together, so a convert job has 2 cores.
+# Python held 163 MB for the 47 million bases of chr21.
+CONVERT_CPU = 2
+# The first run on Hail Batch converted sixteen chromosomes at a time on 16 cores and
+# had read about 5.68 billion records after about nine hours. That is 11,000 records a
+# second for each chromosome, on 16 cores where sixteen conversions use 20. A convert
+# job that has the cores it uses is estimated from that at 14,000 records a second. No
+# such job has run on Hail Batch.
+CONVERT_RECORDS_PER_SECOND = 14_000
 # echtvar encoded 540,000 alleles a second in the tools image under emulation on the
 # same laptop, which is slower than the image runs on a cloud VM.
 ENCODE_ALLELES_PER_SECOND = 540_000
+# sha256sum is assumed to read 100 MB a second. It was not measured.
+DIGEST_BYTES_PER_SECOND = 100e6
 GIB = 2**30
 SPARE_GIB = 20
 
@@ -443,6 +465,45 @@ def check(written: pathlib.Path, returned: pathlib.Path, norm_log: str) -> str:
     )
 
 
+def read_counts(path: pathlib.Path) -> dict[str, Any]:
+    """One chromosome's counts, as its convert step wrote them.
+
+    Raises:
+        ValueError: if the file lacks a count that this script writes, as the file of another commit's script can.
+    """
+    counts = json.loads(path.read_text())
+    lacking = [name for name in ('chromosome', 'written') if name not in counts]
+    lacking += [f'{kind}.{name}' for kind in SOURCES for name in _COUNTS if name not in counts.get(kind, {})]
+    if lacking:
+        raise ValueError(f'{path}: no {", ".join(lacking)}')
+    return counts
+
+
+def written(bcfs: Sequence[str], counts: Sequence[pathlib.Path]) -> int:
+    """The alleles of all chromosomes together, once every chromosome's files are found to belong together.
+
+    The encode job starts with this step, because a chromosome's files may come from an earlier launch. Files
+    that do not belong together then stop the job in its first seconds, and not after the hours of encoding.
+
+    Raises:
+        ValueError: if the counts are not those of chr1 to chr22, chrX and chrY in that order, a file lacks a
+            count, or a BCF does not hold, by its index, as many records as its counts say were written.
+        subprocess.CalledProcessError: if bcftools cannot read the index beside a BCF.
+    """
+    total = 0
+    chromosomes = []
+    for bcf, path in zip(bcfs, counts, strict=True):
+        one = read_counts(path)
+        chromosomes.append(one['chromosome'])
+        held = int(subprocess.run(['bcftools', 'index', '-n', bcf], check=True, capture_output=True, text=True).stdout)
+        if held != one['written']:
+            raise ValueError(f'{bcf} holds {held} records, and {path} says that {one["written"]} were written')
+        total += held
+    if chromosomes != [f'chr{c}' for c in CHROMOSOMES]:
+        raise ValueError(f'the counts are those of {", ".join(chromosomes)}, and not of every chromosome in order')
+    return total
+
+
 def receipt(
     archive: pathlib.Path,
     sha256: str,
@@ -485,19 +546,30 @@ class Job:
 
 @dataclasses.dataclass(frozen=True)
 class Paths:
-    """Where the jobs find their inputs and write their outputs: Hail Batch's paths in a run, names in the plan."""
+    """Where the jobs find the script and their inputs: Hail Batch's paths in a run, names in the plan."""
 
     script: str
     vcfs: Mapping[str, str]
     reference: str
-    bcfs: Mapping[str, str]
-    counts: Mapping[str, str]
-    samples: Mapping[str, str]
-    source_records: str
     run: str
-    published: Mapping[str, str]
 
 
+@dataclasses.dataclass(frozen=True)
+class Converted:
+    """One chromosome's files, where its convert job writes them or where the encode job reads them."""
+
+    bcf: str
+    index: str
+    counts: str
+    sample: str
+
+
+# What follows `chr<N>.` in the names of a chromosome's files in the folder of its run. The index has to lie
+# beside the BCF under this name for bcftools to find it.
+CONVERTED = {'bcf': 'bcf', 'index': 'bcf.csi', 'counts': 'counts.json', 'sample': 'sample.txt'}
+# The marker of a chromosome whose files are all in the folder, and the file of the sources' sizes and digests.
+MARKER = 'complete'
+SOURCE_RECORDS_NAME = 'sources.tsv'
 PUBLISHED = (
     f'{ARCHIVE}.zip',
     f'{ARCHIVE}.zip.sha256',
@@ -508,67 +580,83 @@ PUBLISHED = (
 )
 
 
-def _kept_alleles() -> float:
-    return sum(SOURCE_RECORDS[kind] * KEPT_SHARE[kind] for kind in SOURCES)
+def _kept_alleles(records: Mapping[str, int]) -> float:
+    return sum(records[kind] * KEPT_SHARE[kind] for kind in SOURCES)
 
 
-def convert_job(paths: Paths, cpu: int) -> Job:
-    """The job that converts every chromosome to a BCF, as many at a time as it has cores."""
+def _convert_hours(records: Mapping[str, int]) -> float:
+    return sum(records.values()) / CONVERT_RECORDS_PER_SECOND / 3600
+
+
+def convert_job(paths: Paths, chromosome: str, out: Converted) -> Job:
+    """The job that converts one chromosome to a BCF with its index, its counts and its sample of alleles.
+
+    The job fails as soon as a step of the conversion does, and Hail Batch copies a job's files only if its
+    commands succeeded. Every job is sized for chr1, the largest chromosome.
+    """
     q = shlex.quote
     sources = ' '.join(f'--{kind} {q(vcf)}' for kind, vcf in paths.vcfs.items())
-    digests = '\n'.join(
-        f"""printf '%s\\t%s\\t%s\\n' {kind} "$(stat -c %s {q(vcf)})" "$(sha256sum < {q(vcf)} | cut -d' ' -f1)" """
-        f'>> {q(paths.source_records)}'
-        for kind, vcf in paths.vcfs.items()
-    )
-    copies = '\n'.join(
-        f'mv chr{c}.bcf {q(paths.bcfs[c])}\n'
-        f'mv chr{c}.counts.json {q(paths.counts[c])}\n'
-        f'mv chr{c}.sample.txt {q(paths.samples[c])}'
-        for c in CHROMOSOMES
-    )
+    name = f'chr{chromosome}'
     command = f"""
 set -euo pipefail
 mkdir -p "$BATCH_TMPDIR/work"
 cd "$BATCH_TMPDIR/work"
 python3 {q(paths.script)} header --reference {q(paths.reference)} > header.vcf
-one_chromosome() {{
-    set -euo pipefail
-    python3 {q(paths.script)} convert --chromosome "$1" {sources} --reference {q(paths.reference)} \\
-            --counts "chr$1.counts.json" --sample "chr$1.sample.txt" \\
-        | cat header.vcf - \\
-        | bcftools view --no-version -Ob -o "chr$1.bcf"
-}}
-export -f one_chromosome
-printf '%s\\n' {' '.join(CHROMOSOMES)} | xargs -P {cpu} -I CHROMOSOME bash -c 'one_chromosome CHROMOSOME'
-# The size and SHA-256 of each file as this job read it, for the receipt.
-{digests}
-{copies}
+python3 {q(paths.script)} convert --chromosome {chromosome} {sources} --reference {q(paths.reference)} \\
+        --counts {name}.counts.json --sample {name}.sample.txt \\
+    | cat header.vcf - \\
+    | bcftools view --no-version -Ob --write-index -o {name}.bcf
+mv {name}.bcf {q(out.bcf)}
+mv {name}.bcf.csi {q(out.index)}
+mv {name}.counts.json {q(out.counts)}
+mv {name}.sample.txt {q(out.sample)}
 """
-    records = sum(SOURCE_RECORDS.values())
-    # A chromosome is one stream, so the job takes at least as long as chr1 does.
-    hours = max(records / cpu, LARGEST_CHROMOSOME_RECORDS) / CONVERT_RECORDS_PER_SECOND / 3600
     storage = SPARE_GIB + math.ceil(
-        (sum(SOURCE_BYTES.values()) + REFERENCE_BYTES + _kept_alleles() * BCF_BYTES_PER_ALLELE) / GIB
+        (
+            sum(SOURCE_BYTES.values())
+            + REFERENCE_BYTES
+            + _kept_alleles(LARGEST_CHROMOSOME_RECORDS) * BCF_BYTES_PER_ALLELE
+        )
+        / GIB
     )
-    return Job('Convert SpliceAI 1.3', cpu, storage, 48, command, hours)
+    return Job(f'Convert {name}', CONVERT_CPU, storage, 48, command, _convert_hours(LARGEST_CHROMOSOME_RECORDS))
 
 
-def encode_job(paths: Paths) -> Job:
+def sources_job(paths: Paths, out: str) -> Job:
+    """The job that writes the size and SHA-256 of each of the two files, for the receipt."""
+    q = shlex.quote
+    digests = '\n'.join(
+        f"""printf '%s\\t%s\\t%s\\n' {kind} "$(stat -c %s {q(vcf)})" "$(sha256sum < {q(vcf)} | cut -d' ' -f1)" """
+        f'>> {q(out)}'
+        for kind, vcf in paths.vcfs.items()
+    )
+    command = f"""
+set -euo pipefail
+{digests}
+"""
+    storage = SPARE_GIB + math.ceil(sum(SOURCE_BYTES.values()) / GIB)
+    hours = sum(SOURCE_BYTES.values()) / DIGEST_BYTES_PER_SECOND / 3600
+    return Job('Digest the SpliceAI 1.3 files', 1, storage, 12, command, hours)
+
+
+def encode_job(
+    paths: Paths, converted: Mapping[str, Converted], source_records: str, published: Mapping[str, str]
+) -> Job:
     """The job that encodes the archive from the BCFs, reads the sample back and hands on what is published."""
     q = shlex.quote
-    bcfs = ' '.join(q(paths.bcfs[c]) for c in CHROMOSOMES)
-    counts = ' '.join(q(paths.counts[c]) for c in CHROMOSOMES)
-    samples = ' '.join(q(paths.samples[c]) for c in CHROMOSOMES)
+    bcfs = ' '.join(q(converted[c].bcf) for c in CHROMOSOMES)
+    counts = ' '.join(q(converted[c].counts) for c in CHROMOSOMES)
+    samples = ' '.join(q(converted[c].sample) for c in CHROMOSOMES)
     as_written = '\\t'.join(f'%INFO/{field["field"]}' for field in fields())
     as_returned = '\\t'.join(f'%INFO/{field["alias"]}' for field in fields())
-    out = paths.published
+    out = published
     command = f"""
 set -euo pipefail
 mkdir -p "$BATCH_TMPDIR/work"
 cd "$BATCH_TMPDIR/work"
 python3 {q(paths.script)} config > {ARCHIVE}.config.json
-written=$(python3 {q(paths.script)} written {counts})
+# Every chromosome's files are looked at before the hours of encoding.
+written=$(python3 {q(paths.script)} written --bcfs {bcfs} --counts {counts})
 if ! echtvar encode {ARCHIVE}.zip {ARCHIVE}.config.json {bcfs} 2> encode.log; then
     cat encode.log >&2
     exit 1
@@ -593,7 +681,7 @@ python3 {q(paths.script)} check --written sample.written.tsv --returned sample.r
     --norm-log sample.norm.log > {ARCHIVE}.check.txt
 cat {ARCHIVE}.check.txt
 python3 {q(paths.script)} receipt --archive {ARCHIVE}.zip --sha256 "$digest" --check {ARCHIVE}.check.txt \\
-    --source-records {q(paths.source_records)} --run {q(paths.run)} --counts {counts} > receipt.json
+    --source-records {q(source_records)} --run {q(paths.run)} --counts {counts} > receipt.json
 printf '%s\\n' {q(TERMS)} > TERMS.txt
 cp {ARCHIVE}.zip.sha256 {q(out[f'{ARCHIVE}.zip.sha256'])}
 cp {ARCHIVE}.config.json {q(out[f'{ARCHIVE}.config.json'])}
@@ -602,7 +690,7 @@ cp receipt.json {q(out['receipt.json'])}
 cp TERMS.txt {q(out['TERMS.txt'])}
 mv {ARCHIVE}.zip {q(out[f'{ARCHIVE}.zip'])}
 """
-    kept = _kept_alleles()
+    kept = _kept_alleles(SOURCE_RECORDS)
     hours = kept / ENCODE_ALLELES_PER_SECOND / 3600
     storage = SPARE_GIB + math.ceil(
         (REFERENCE_BYTES + kept * (BCF_BYTES_PER_ALLELE + 2 * ARCHIVE_BYTES_PER_ALLELE)) / GIB
@@ -610,46 +698,102 @@ mv {ARCHIVE}.zip {q(out[f'{ARCHIVE}.zip'])}
     return Job('Encode and check SpliceAI 1.3', 4, storage, 48, command, hours)
 
 
-def print_plan(reference: str, tools_image: str, cpu: int) -> None:
+def marker_command(commit: str, out: str) -> str:
+    """The command of the job that marks a chromosome whose convert job has succeeded, with the commit of the launch."""
+    return f"printf '%s\\n' {shlex.quote(commit)} > {shlex.quote(out)}\n"
+
+
+def print_plan(reference: str, tools_image: str) -> None:
     """Prints what `--launch` would submit, with names in place of Hail Batch's paths. Submits and reads nothing."""
     paths = Paths(
         script='spliceai1_echtvar.py',
         vcfs={kind: f'<inputs>/{name}' for kind, name in SOURCES.items()},
         reference='<inputs>/' + reference.rsplit('/', 1)[1],
-        bcfs={c: f'<convert>/chr{c}.bcf' for c in CHROMOSOMES},
-        counts={c: f'<convert>/chr{c}.counts.json' for c in CHROMOSOMES},
-        samples={c: f'<convert>/chr{c}.sample.txt' for c in CHROMOSOMES},
-        source_records='<convert>/sources.tsv',
         run='<inputs>/run.json',
-        published={name: f'<published>/{name}' for name in PUBLISHED},
     )
-    jobs = [convert_job(paths, cpu), encode_job(paths)]
-    kept = _kept_alleles()
+    converted = {
+        c: Converted(**{file: f'<kept>/chr{c}.{suffix}' for file, suffix in CONVERTED.items()}) for c in CHROMOSOMES
+    }
+    largest = CHROMOSOMES[0]
+    converting = convert_job(paths, largest, converted[largest])
+    digesting = sources_job(paths, f'<kept>/{SOURCE_RECORDS_NAME}')
+    encoding = encode_job(
+        paths, converted, f'<kept>/{SOURCE_RECORDS_NAME}', {name: f'<published>/{name}' for name in PUBLISHED}
+    )
+    kept = _kept_alleles(SOURCE_RECORDS)
+    records = sum(SOURCE_RECORDS.values())
     print('DRY: nothing is submitted, read or written. With --launch, inside the analysis-runner, these jobs run.\n')
-    print('Inputs, which Hail Batch copies to the disk of a job that names them:')
+    print('Inputs, which Hail Batch copies to the disk of each job that names them:')
     for kind, name in SOURCES.items():
         print(f'  {SOURCE_FOLDER}/{name} (+ .tbi)  {SOURCE_BYTES[kind]:,} bytes, {SOURCE_RECORDS[kind]:,} records')
     print(f'  {reference} (+ .fai)  {REFERENCE_BYTES:,} bytes')
     print(f'\nOutput, with --dataset common --access-level test --output-dir {OUTPUT_DIR}:')
     for name in PUBLISHED:
         print(f'  gs://cpg-common-test/{OUTPUT_DIR}/{ARCHIVE}/{name}')
+    print(
+        f'\nKept for a later launch, as <kept>/ below: gs://cpg-common-test-tmp/{KEPT_FOLDER}/<run>/, where <run> '
+        'is the commit of the launch unless --run names it:'
+    )
+    print(f'  chr<N>.{", chr<N>.".join(CONVERTED.values())} and, after them, chr<N>.{MARKER}')
+    print(f'  {SOURCE_RECORDS_NAME}')
+    print(
+        f'A launch starts no convert job for a chromosome whose chr<N>.{MARKER} is there, and no digest job if '
+        f'{SOURCE_RECORDS_NAME} is.'
+    )
     print(f'\nTools image: {tools_image}')
     print(
-        f'\nEstimates, from the first million records of each file: {kept / 1e9:.1f} billion alleles kept of '
-        f'{sum(SOURCE_RECORDS.values()) / 1e9:.2f} billion records, BCFs of up to '
-        f'{kept * BCF_BYTES_PER_ALLELE / GIB:.0f} GiB and an archive of up to '
-        f'{kept * ARCHIVE_BYTES_PER_ALLELE / GIB:.0f} GiB. No job has run on Hail Batch, and the times rest on rates '
-        'measured on a laptop.'
+        f'\nSizes, estimated from the first million records of each file: {kept / 1e9:.1f} billion alleles kept of '
+        f'{records / 1e9:.2f} billion records, BCFs of up to {kept * BCF_BYTES_PER_ALLELE / GIB:.0f} GiB and an '
+        f'archive of up to {kept * ARCHIVE_BYTES_PER_ALLELE / GIB:.0f} GiB.'
     )
-    for job in jobs:
+    print(
+        'Times. Measured: all of chr21, 125 million records, converts in 10.3 minutes on a laptop, where Python '
+        'uses one core and bcftools a third of one. The first run on Hail Batch, which converted sixteen '
+        'chromosomes at a time on 16 cores, had read about 5.68 billion records after about nine hours. Estimated '
+        f'from the two: a convert job reads {CONVERT_RECORDS_PER_SECOND:,} records a second. No convert job of this '
+        'size and no encode job has run on Hail Batch.'
+    )
+
+    def show(job: Job, title: str, expected: str) -> None:
         print(
-            f'\n=== Job: {job.name}\n    machine: {job.cpu} cores, memory "standard" (3.75 GiB a core), '
+            f'\n=== Job: {title}\n    machine: {job.cpu} {"core" if job.cpu == 1 else "cores"}, memory "standard" (3.75 GiB a core), '
             f'{job.storage_gib} GiB of storage, a standard VM (not spot), stopped after {job.timeout_hours} hours\n'
-            f'    expected: about {job.expected_hours:.1f} hours'
+            f'    expected: {expected}'
         )
         print(job.command)
-    core_hours = sum(job.cpu * job.expected_hours for job in jobs)
-    disk_hours = sum(job.storage_gib * job.expected_hours for job in jobs)
+
+    convert_hours = _convert_hours(SOURCE_RECORDS)
+    show(
+        converting,
+        f'{converting.name}, and one such job for each of the other {len(CHROMOSOMES) - 1} chromosomes',
+        f'about {converting.expected_hours:.1f} hours for chr{largest}, the largest, and {convert_hours:.0f} hours '
+        f'for the {len(CHROMOSOMES)} jobs together, which run side by side',
+    )
+    print(
+        f'=== Job: Mark chr<N> converted, one after each convert job that has succeeded\n'
+        f'    machine: a quarter of a core, a standard VM (not spot)\n\n'
+        f'{marker_command("<commit of the launch>", f"<kept>/chr<N>.{MARKER}")}'
+    )
+    show(digesting, digesting.name, f'about {digesting.expected_hours:.1f} hours, beside the convert jobs')
+    show(
+        encoding,
+        f'{encoding.name}, after every convert job',
+        f'about {encoding.expected_hours:.1f} hours, at a rate measured under emulation on a laptop',
+    )
+    wall = converting.expected_hours + encoding.expected_hours
+    core_hours = (
+        converting.cpu * convert_hours + digesting.cpu * digesting.expected_hours + encoding.cpu * encoding.expected_hours
+    )
+    disk_hours = (
+        converting.storage_gib * convert_hours
+        + digesting.storage_gib * digesting.expected_hours
+        + encoding.storage_gib * encoding.expected_hours
+    )
+    print(
+        f'Time: about {wall:.0f} hours from the launch to the archive, if every job starts at once: chr{largest} '
+        'and then the encoding. Hail Batch also copies the inputs to each job, which is not in these numbers and '
+        'was not measured.'
+    )
     print(
         f'Cost: about {core_hours:.0f} core-hours and {disk_hours:,.0f} GiB-hours of disk on standard VMs, both '
         "estimates. Hail Batch bills them at the deployment's rates, which this script does not know: read the "
@@ -657,7 +801,7 @@ def print_plan(reference: str, tools_image: str, cpu: int) -> None:
     )
     print(
         '\nTo launch, from a pushed commit of the repository that holds the script. This is a billed run, which a '
-        'maintainer approves:\n\n'
+        'maintainer approves. The same command, from the same commit, launches a run again that has failed:\n\n'
         '    analysis-runner --dataset common --access-level test \\\n'
         f'        --output-dir {OUTPUT_DIR} \\\n'
         '        --description "SpliceAI 1.3 echtvar archive" \\\n'
@@ -665,10 +809,17 @@ def print_plan(reference: str, tools_image: str, cpu: int) -> None:
     )
 
 
-def launch(reference: str, tools_image: str, cpu: int) -> None:
-    """Submits the two jobs to Hail Batch. Runs inside the analysis-runner.
+def launch(reference: str, tools_image: str, run_name: str | None) -> None:
+    """Submits the jobs to Hail Batch: a convert job for each chromosome that the run's folder lacks, and the rest.
 
-    Both jobs run on standard VMs: each holds the whole of its work, which a reclaimed spot VM would lose.
+    A chromosome's files reach the folder when its convert job has succeeded, and a job that depends on it then
+    writes the marker. Hail Batch counts a job as succeeded once all of its files are copied, so a marker says
+    that the chromosome's files are all there and are those of one job. The encode job reads every chromosome
+    from the folder, whichever launch converted it, and waits for the markers of this one.
+
+    Every job runs on a standard VM. A convert job could run on a spot VM, because Hail Batch starts a reclaimed
+    job again from its beginning and keeps no file of the lost attempt. It does not, because the job of chr1 runs
+    for most of a day, and every reclaim would cost the hours that it had run.
 
     Raises:
         RuntimeError: outside the analysis-runner's driver image, which holds cpg_utils.
@@ -684,11 +835,13 @@ def launch(reference: str, tools_image: str, cpu: int) -> None:
     here = pathlib.Path(__file__).resolve()
     guid = cpg_utils.config.config_retrieve(['workflow', 'ar-guid'])
     run_tmp = cpg_utils.config.dataset_path(f'spliceai1_echtvar/{guid}', category='tmp')
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=here.parent, text=True).strip()
+    kept = cpg_utils.config.dataset_path(f'{KEPT_FOLDER}/{run_name or commit}', category='tmp')
     run = {
         'tools': {'image': tools_image, 'pipeline_commit': TOOLS_COMMIT},
         'script': {
             'script': here.name,
-            'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=here.parent, text=True).strip(),
+            'commit': commit,
             'analysis_runner': guid,
             'access_level': cpg_utils.config.config_retrieve(['workflow', 'access_level']),
             'reference': reference,
@@ -706,21 +859,14 @@ def launch(reference: str, tools_image: str, cpu: int) -> None:
         for kind, name in SOURCES.items()
     }
     fasta = batch.read_input_group(**{'fasta': reference, 'fasta.fai': f'{reference}.fai'})['fasta']
-    converting = batch.new_bash_job('Convert SpliceAI 1.3', attributes={'tool': 'bcftools'})
-    encoding = batch.new_bash_job('Encode and check SpliceAI 1.3', attributes={'tool': 'echtvar'})
-    published = {name: re.sub(r'\W', '_', name) for name in PUBLISHED}
     paths = Paths(
         script=str(batch.read_input(f'{run_tmp}/{here.name}')),
         vcfs={kind: str(vcf) for kind, vcf in vcfs.items()},
         reference=str(fasta),
-        bcfs={c: str(converting[f'bcf_chr{c}']) for c in CHROMOSOMES},
-        counts={c: str(converting[f'counts_chr{c}']) for c in CHROMOSOMES},
-        samples={c: str(converting[f'sample_chr{c}']) for c in CHROMOSOMES},
-        source_records=str(converting['sources']),
         run=str(batch.read_input(f'{run_tmp}/run.json')),
-        published={name: str(encoding[resource]) for name, resource in published.items()},
     )
-    for job, planned in ((converting, convert_job(paths, cpu)), (encoding, encode_job(paths))):
+
+    def submit(job: Any, planned: Job) -> None:
         job.image(tools_image)
         job.cpu(planned.cpu)
         job.memory('standard')
@@ -728,6 +874,50 @@ def launch(reference: str, tools_image: str, cpu: int) -> None:
         job.timeout(planned.timeout_hours * 3600)
         job.spot(False)
         job.command(planned.command)
+
+    awaited = []
+    converted = {}
+    for c in CHROMOSOMES:
+        stem = f'{kept}/chr{c}'
+        marker = cpg_utils.to_path(f'{stem}.{MARKER}')
+        if marker.exists():
+            print(f'chr{c}: no job, {stem}.* were converted by the launch at commit {marker.read_text().strip()}')
+        else:
+            converting = batch.new_bash_job(f'Convert chr{c}', attributes={'tool': 'bcftools'})
+            converting.declare_resource_group(out={suffix: '{root}.' + suffix for suffix in CONVERTED.values()})
+            out = Converted(**{file: str(converting.out[suffix]) for file, suffix in CONVERTED.items()})
+            submit(converting, convert_job(paths, c, out))
+            batch.write_output(converting.out, stem)
+            marking = batch.new_bash_job(f'Mark chr{c} converted')
+            marking.image(tools_image)
+            marking.cpu(0.25)
+            marking.spot(False)
+            marking.depends_on(converting)
+            marking.command(marker_command(commit, str(marking.marker)))
+            batch.write_output(marking.marker, f'{stem}.{MARKER}')
+            awaited.append(marking)
+        files = batch.read_input_group(**{suffix: f'{stem}.{suffix}' for suffix in CONVERTED.values()})
+        converted[c] = Converted(**{file: str(files[suffix]) for file, suffix in CONVERTED.items()})
+    source_records = f'{kept}/{SOURCE_RECORDS_NAME}'
+    if cpg_utils.to_path(source_records).exists():
+        print(f'no digest job, {source_records} is there')
+    else:
+        digesting = batch.new_bash_job('Digest the SpliceAI 1.3 files', attributes={'tool': 'sha256sum'})
+        submit(digesting, sources_job(paths, str(digesting.sources)))
+        batch.write_output(digesting.sources, source_records)
+        awaited.append(digesting)
+    encoding = batch.new_bash_job('Encode and check SpliceAI 1.3', attributes={'tool': 'echtvar'})
+    encoding.depends_on(*awaited)
+    published = {name: re.sub(r'\W', '_', name) for name in PUBLISHED}
+    submit(
+        encoding,
+        encode_job(
+            paths,
+            converted,
+            str(batch.read_input(source_records)),
+            {name: str(encoding[resource]) for name, resource in published.items()},
+        ),
+    )
     for name, resource in published.items():
         batch.write_output(encoding[resource], cpg_utils.config.output_path(f'{ARCHIVE}/{name}'))
     batch.run(wait=False)
@@ -738,7 +928,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument('--launch', action='store_true', help='submit the jobs; without it the plan is printed')
     parser.add_argument('--reference', default=REFERENCE, help="the reference that the families' VCFs are called against")
     parser.add_argument('--tools-image', default=TOOLS_IMAGE, help='the tools image, as <image>@sha256:<digest>')
-    parser.add_argument('--cpu', type=int, default=16, help='cores of the conversion, a chromosome on each')
+    parser.add_argument(
+        '--run',
+        help="the name of the folder that keeps the run's converted chromosomes; the commit of the launch if not given",
+    )
     steps = parser.add_subparsers(dest='step', metavar='step', help='a step of a job; see the module text')
 
     step = steps.add_parser('header')
@@ -752,7 +945,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     step.add_argument('--sample', type=pathlib.Path, required=True)
     steps.add_parser('config')
     step = steps.add_parser('written')
-    step.add_argument('counts', type=pathlib.Path, nargs='+')
+    step.add_argument('--bcfs', nargs='+', required=True, help='the BCF of each chromosome, with its index beside it')
+    step.add_argument('--counts', type=pathlib.Path, nargs='+', required=True)
     step = steps.add_parser('check')
     step.add_argument('--written', type=pathlib.Path, required=True)
     step.add_argument('--returned', type=pathlib.Path, required=True)
@@ -777,7 +971,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif args.step == 'config':
         print(json.dumps(fields(), indent=2))
     elif args.step == 'written':
-        print(sum(json.loads(path.read_text())['written'] for path in args.counts))
+        print(written(args.bcfs, args.counts))
     elif args.step == 'check':
         print(check(args.written, args.returned, args.norm_log.read_text()))
     elif args.step == 'receipt':
@@ -788,16 +982,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         document = receipt(
             args.archive,
             args.sha256,
-            [json.loads(path.read_text()) for path in args.counts],
+            [read_counts(path) for path in args.counts],
             described,
             args.check.read_text().strip(),
             json.loads(args.run.read_text()),
         )
         print(json.dumps(document, indent=2))
     elif args.launch:
-        launch(args.reference, args.tools_image, args.cpu)
+        launch(args.reference, args.tools_image, args.run)
     else:
-        print_plan(args.reference, args.tools_image, args.cpu)
+        print_plan(args.reference, args.tools_image)
 
 
 if __name__ == '__main__':
