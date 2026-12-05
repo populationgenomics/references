@@ -27,8 +27,9 @@ A run converts each chromosome in a job of its own, and a last job encodes the a
 from the 24 BCFs. A job that fails stops no other job. Each chromosome's files are kept in
 the dataset's temporary bucket, in a folder named after the commit of the launch, and a
 marker is written there once all of them have arrived. A launch starts no job for a
-chromosome whose marker it finds. So a run that failed is launched again from the same
-commit, with the same command, and converts only the chromosomes that are missing.
+chromosome whose marker and files it finds. So a run that failed is launched again from
+the same commit, with the same command, once its batch has ended, and converts only the
+chromosomes that are missing. The bucket deletes a file eight days after it was written.
 `--run` names the folder otherwise. A later commit that leaves the conversion as it was
 is launched with `--run <the earlier commit>` and finds the chromosomes of that launch.
 
@@ -592,7 +593,8 @@ def convert_job(paths: Paths, chromosome: str, out: Converted) -> Job:
     """The job that converts one chromosome to a BCF with its index, its counts and its sample of alleles.
 
     The job fails as soon as a step of the conversion does, and Hail Batch copies a job's files only if its
-    commands succeeded. Every job is sized for chr1, the largest chromosome.
+    commands succeeded. Every job is sized for chr1, the largest chromosome, and may run for four days: chr1 is
+    expected to take one, at a rate that no job of this size has shown yet.
     """
     q = shlex.quote
     sources = ' '.join(f'--{kind} {q(vcf)}' for kind, vcf in paths.vcfs.items())
@@ -619,7 +621,7 @@ mv {name}.sample.txt {q(out.sample)}
         )
         / GIB
     )
-    return Job(f'Convert {name}', CONVERT_CPU, storage, 48, command, _convert_hours(LARGEST_CHROMOSOME_RECORDS))
+    return Job(f'Convert {name}', CONVERT_CPU, storage, 96, command, _convert_hours(LARGEST_CHROMOSOME_RECORDS))
 
 
 def sources_job(paths: Paths, out: str) -> Job:
@@ -698,9 +700,9 @@ mv {ARCHIVE}.zip {q(out[f'{ARCHIVE}.zip'])}
     return Job('Encode and check SpliceAI 1.3', 4, storage, 48, command, hours)
 
 
-def marker_command(commit: str, out: str) -> str:
-    """The command of the job that marks a chromosome whose convert job has succeeded, with the commit of the launch."""
-    return f"printf '%s\\n' {shlex.quote(commit)} > {shlex.quote(out)}\n"
+def marker_command(made: Mapping[str, str], out: str) -> str:
+    """The command of the job that marks a chromosome whose convert job has succeeded, with what converted it."""
+    return f"printf '%s\\n' {shlex.quote(json.dumps(made))} > {shlex.quote(out)}\n"
 
 
 def print_plan(reference: str, tools_image: str) -> None:
@@ -737,7 +739,7 @@ def print_plan(reference: str, tools_image: str) -> None:
     print(f'  chr<N>.{", chr<N>.".join(CONVERTED.values())} and, after them, chr<N>.{MARKER}')
     print(f'  {SOURCE_RECORDS_NAME}')
     print(
-        f'A launch starts no convert job for a chromosome whose chr<N>.{MARKER} is there, and no digest job if '
+        'A launch starts no convert job for a chromosome whose five files are there, and no digest job if '
         f'{SOURCE_RECORDS_NAME} is.'
     )
     print(f'\nTools image: {tools_image}')
@@ -772,7 +774,10 @@ def print_plan(reference: str, tools_image: str) -> None:
     print(
         f'=== Job: Mark chr<N> converted, one after each convert job that has succeeded\n'
         f'    machine: a quarter of a core, a standard VM (not spot)\n\n'
-        f'{marker_command("<commit of the launch>", f"<kept>/chr<N>.{MARKER}")}'
+        + marker_command(
+            {'commit': '<commit of the launch>', 'tools_image': tools_image, 'reference': reference},
+            f'<kept>/chr<N>.{MARKER}',
+        )
     )
     show(digesting, digesting.name, f'about {digesting.expected_hours:.1f} hours, beside the convert jobs')
     show(
@@ -814,8 +819,10 @@ def launch(reference: str, tools_image: str, run_name: str | None) -> None:
 
     A chromosome's files reach the folder when its convert job has succeeded, and a job that depends on it then
     writes the marker. Hail Batch counts a job as succeeded once all of its files are copied, so a marker says
-    that the chromosome's files are all there and are those of one job. The encode job reads every chromosome
-    from the folder, whichever launch converted it, and waits for the markers of this one.
+    that the chromosome's files were all there and are those of one job. The marker is the youngest of them, and
+    the bucket deletes by age, so a chromosome counts as converted only if its four files are there as well. The
+    encode job reads every chromosome from the folder, whichever launch converted it, and waits for the markers
+    of this one.
 
     Every job runs on a standard VM. A convert job could run on a spot VM, because Hail Batch starts a reclaimed
     job again from its beginning and keeps no file of the lost attempt. It does not, because the job of chr1 runs
@@ -823,7 +830,8 @@ def launch(reference: str, tools_image: str, run_name: str | None) -> None:
 
     Raises:
         RuntimeError: outside the analysis-runner's driver image, which holds cpg_utils.
-        ValueError: if the image is not named by its digest, or the archive's folder already holds a file.
+        ValueError: if the image is not named by its digest, the archive's folder already holds a file, or the
+            run's folder holds a chromosome that was converted with another image or reference.
     """
     if cpg_utils is None:
         raise RuntimeError('--launch runs inside the analysis-runner, whose driver image holds cpg_utils')
@@ -875,13 +883,19 @@ def launch(reference: str, tools_image: str, run_name: str | None) -> None:
         job.spot(False)
         job.command(planned.command)
 
+    made = {'commit': commit, 'tools_image': tools_image, 'reference': reference}
     awaited = []
     converted = {}
     for c in CHROMOSOMES:
         stem = f'{kept}/chr{c}'
-        marker = cpg_utils.to_path(f'{stem}.{MARKER}')
-        if marker.exists():
-            print(f'chr{c}: no job, {stem}.* were converted by the launch at commit {marker.read_text().strip()}')
+        if all(cpg_utils.to_path(f'{stem}.{suffix}').exists() for suffix in (MARKER, *CONVERTED.values())):
+            found = json.loads(cpg_utils.to_path(f'{stem}.{MARKER}').read_text())
+            if any(found[key] != made[key] for key in ('tools_image', 'reference')):
+                raise ValueError(
+                    f'{stem}.* were converted with {found}, and this launch has {made}. A launch finds the '
+                    'chromosomes of an earlier one again only with the same image and reference'
+                )
+            print(f'chr{c}: no job, {stem}.* were converted by the launch at commit {found["commit"]}')
         else:
             converting = batch.new_bash_job(f'Convert chr{c}', attributes={'tool': 'bcftools'})
             converting.declare_resource_group(out={suffix: '{root}.' + suffix for suffix in CONVERTED.values()})
@@ -893,7 +907,7 @@ def launch(reference: str, tools_image: str, run_name: str | None) -> None:
             marking.cpu(0.25)
             marking.spot(False)
             marking.depends_on(converting)
-            marking.command(marker_command(commit, str(marking.marker)))
+            marking.command(marker_command(made, str(marking.marker)))
             batch.write_output(marking.marker, f'{stem}.{MARKER}')
             awaited.append(marking)
         files = batch.read_input_group(**{suffix: f'{stem}.{suffix}' for suffix in CONVERTED.values()})
