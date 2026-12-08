@@ -3,10 +3,10 @@ Encodes Illumina's precomputed SpliceAI2 scores as echtvar archives, one per con
 
 The scores are two directories of per-contig tables, <snv_dir>/chrN.tsv.gz and
 <indel_dir>/chrN.tsv.gz (there is no indel table for chrY). Each is sorted by position and
-has ~85 columns, of which the seven in FIELDS are kept. This script is run through
+has ~85 columns, of which the five in FIELDS are kept. This script is run through
 analysis-runner and starts one Hail Batch job per contig, which streams
 
-    gzip -dc snv, indel  ->  keep 12 columns  ->  sort -m on position
+    gzip -dc snv, indel  ->  keep 10 columns  ->  sort -m on position
         ->  one VCF record per variant  ->  echtvar encode  ->  <output_dir>/chrN.zip
 
 so nothing but the two localised inputs and the archive is written to the job's disk.
