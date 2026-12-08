@@ -27,12 +27,11 @@ Things the encoding relies on, all checked in the job, which fails rather than g
   ('.') instead of a number, both for those cells and for variants not in the archive.
 - Row count. The job fails unless echtvar reports as many variants as records were sent.
 
-Merging the per-contig archives into one zip is a separate, later step. The config that
-the archives were encoded with is written beside them as echtvar_config.json.
+Merging the per-contig archives into one zip is a separate, later step.
 
     analysis-runner --dataset common --access-level full --output-dir spliceai2_echtvar \\
         --description 'SpliceAI2 echtvar encode' \\
-        python3 reference_generating_scripts/spliceai2_echtvar_encode.py [--contigs chr21 chrY]
+        python3 huggingface/spliceai2_echtvar_encode.py [--contigs chr21 chrY]
 """
 
 import json
@@ -40,9 +39,12 @@ import logging
 import shlex
 from argparse import ArgumentParser
 from os.path import join
+from pathlib import Path as PathPath
 
-from cpg_utils import to_path
-from cpg_utils.config import ConfigError, image_path
+import hailtop.batch as hb
+
+from cpg_utils import Path, to_path
+from cpg_utils.config import config_retrieve
 from cpg_utils.hail_batch import get_batch
 
 SPLICEAI2_GRCH38 = 'gs://cpg-common-main/references/spliceAI2/precomputed_scores_v2.0/GRCh38'
@@ -100,106 +102,16 @@ ECHTVAR_CONFIG = [
 # a default value for the Echtvar Docker image
 ECHTVAR_IMAGE = 'australia-southeast1-docker.pkg.dev/cpg-common/images/echtvar:v0.2.4-1'
 
-# Keeps the columns named in `cols`, in that order, from one table, and drops its header.
-# The columns are found by name, so a table with reordered columns is still read correctly,
-# and one without them stops the job.
-SELECT_AWK = r"""
-function fail(why) {
-    printf "select.awk: %s line %d: %s\n", label, NR, why > "/dev/stderr"
-    failed = 1
-    exit 1
-}
-BEGIN { FS = OFS = "\t"; n = split(cols, want, ",") }
-NR == 1 {
-    for (i = 1; i <= NF; i++) at[$i] = i
-    for (j = 1; j <= n; j++) {
-        if (!(want[j] in at)) fail("the header has no column " want[j])
-        idx[j] = at[want[j]]
-    }
-    next
-}
-$1 != chrom { fail("a row of " $1 " in the table of " chrom) }
-{
-    line = $(idx[1])
-    for (j = 2; j <= n; j++) line = line OFS $(idx[j])
-    print line
-}
-END { if (!failed && NR < 2) { printf "select.awk: %s has no rows\n", label > "/dev/stderr"; exit 1 } }
-"""
 
-# Turns the position-sorted rows of select.awk (chrom pos ref alt strand value...) into VCF
-# records, one per ref/alt at each position. Rows of the same variant, one per strand, are
-# collapsed: each field takes the value furthest from zero. All the rows of a position are
-# held before any is printed, so the rows of a variant need not be adjacent.
-# Written for mawk as well as gawk: no interval expressions, no `delete array`.
-COLLAPSE_AWK = r"""
-function fail(why) {
-    printf "collapse.awk: row %d: %s: %s\n", NR, why, $0 > "/dev/stderr"
-    failed = 1
-    exit 1
-}
-function flush(    i, j, key, info, v) {
-    for (i = 1; i <= n_keys; i++) {
-        key = order[i]
-        info = ""
-        for (j = 1; j <= n_fields; j++) {
-            if (!((key, j) in best)) continue
-            v = best[key, j]
-            # echtvar truncates value * 100: the nudge keeps 0.53 from being stored as 0.52
-            if (v > 0) v += 0.003
-            else if (v < 0) v -= 0.003
-            else v = 0
-            info = info (info == "" ? "" : ";") name[j] "=" sprintf("%.3f", v)
-        }
-        print chrom, pos, ".", key, ".", ".", (info == "" ? "." : info)
-        written++
-    }
-    split("", order)
-    split("", seen)
-    split("", best)
-    n_keys = 0
-}
-BEGIN { FS = OFS = "\t"; n_fields = split(names, name, ","); pos = 0 }
-NF != n_fields + 5 { fail("not " (n_fields + 5) " columns") }
-$1 != chrom { fail("not a row of " chrom) }
-$2 !~ /^[1-9][0-9]*$/ { fail("not a position") }
-$2 + 0 < pos { fail("position below the previous row's " pos) }
-$2 + 0 > pos { flush(); pos = $2 + 0 }
-$3 !~ /^[ACGT]+$/ || $4 !~ /^[ACGT]+$/ {
-    # echtvar would encode any other base as T
-    if (skipped++ < 10) printf "collapse.awk: skipping non-ACGT allele: %s\n", $0 > "/dev/stderr"
-    next
-}
-{
-    key = $3 OFS $4
-    if (!(key in seen)) { seen[key] = 1; order[++n_keys] = key }
-    for (j = 1; j <= n_fields; j++) {
-        cell = $(j + 5)
-        if (cell == "" || cell == "." || cell == "NA" || cell == "nan" || cell == "NaN") continue
-        if (cell !~ /^-?[01](\.[0-9][0-9]?)?$/ || cell + 0 > 1 || cell + 0 < -1) {
-            fail("column " (j + 5) " is not a two-decimal value in [-1, 1]")
-        }
-        v = cell + 0
-        if (!((key, j) in best)) { best[key, j] = v; continue }
-        b = best[key, j]
-        if ((v < 0 ? -v : v) > (b < 0 ? -b : b)) best[key, j] = v
-    }
-}
-END {
-    if (failed) exit 1
-    flush()
-    printf "collapse.awk: %d records, %d rows skipped for non-ACGT alleles\n", written, skipped > "/dev/stderr"
-    print written + 0 > count_file
-}
-"""
-
-
-def vcf_header(chrom: str) -> str:
+def vcf_header_lines() -> str:
+    """Writes all contigs to a single header."""
     lines = [
         '##fileformat=VCFv4.2',
         '##source=SpliceAI2 precomputed scores v2.0, GRCh38',
-        f'##contig=<ID={chrom},length={CONTIG_LENGTHS[chrom]}>',
     ]
+    for chrom, length in CONTIG_LENGTHS.items():
+        lines.append(f'##contig=<ID={chrom},length={length}>')
+
     for column, name in FIELDS.items():
         lines.append(
             f'##INFO=<ID={name},Number=1,Type=Float,Description="SpliceAI2 {column}, '
@@ -209,39 +121,31 @@ def vcf_header(chrom: str) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def heredoc(path: str, content: str, marker: str) -> str:
-    """Shell that writes `content` to `path` exactly as it is."""
-    assert marker not in content
-    return f"cat > {path} <<'{marker}'\n{content.strip(chr(10))}\n{marker}\n"
-
-
-def encode_command(chrom: str, tables: dict[str, str], output: str) -> str:
+def encode_command(chrom: str, tables: dict[str, str], output: str, config_file, collapse_script, select_script, vcf_header) -> str:
     """
-    The shell of one contig's job.
+    The shell of one contig's job. Takes localised versions of the select and collapse script, config, and the header.
 
     Args:
         chrom: the contig, a key of CONTIG_LENGTHS
         tables: label ('snv', 'indel') -> path of that table in the job, one or both
         output: path the job writes the echtvar archive to
+        config_file: path to localised config file
+        collapse_script: path to collapse script
+        select_script: path to select script
+        vcf_header: path to vcf header
     """
     columns = ','.join(KEY_COLUMNS + list(FIELDS))
     names = ','.join(FIELDS.values())
 
     script = 'set -euo pipefail\nexport LC_ALL=C\n'
-    script += heredoc('select.awk', SELECT_AWK, 'SELECT_AWK_EOF')
-    script += heredoc('collapse.awk', COLLAPSE_AWK, 'COLLAPSE_AWK_EOF')
-    script += heredoc('header.vcf', vcf_header(chrom), 'HEADER_EOF')
-    script += heredoc('config.json', json.dumps(ECHTVAR_CONFIG, indent=2), 'CONFIG_EOF')
 
-    # Each table is read by a background pipeline into a FIFO, and waited for by pid below:
-    # the exit status of a <(process substitution) would be lost, and a failed read would
-    # look like a short table.
+    # Each table is read by a background pipeline into a FIFO, and waited for by pid below
     script += 'pids=""\n'
     for label, path in tables.items():
         script += (
             f'mkfifo {label}.fifo\n'
             f'gzip -dc {path} '
-            f'| awk -v chrom={chrom} -v label={label} -v cols={columns} -f select.awk > {label}.fifo &\n'
+            f'| awk -v chrom={chrom} -v label={label} -v cols={columns} -f {select_script} > {label}.fifo &\n'
             'pids="${pids} $!"\n'
         )
     fifos = ' '.join(f'{label}.fifo' for label in tables)
@@ -249,10 +153,10 @@ def encode_command(chrom: str, tables: dict[str, str], output: str) -> str:
     # -s: rows at one position stay in table order, all of the first table's then the second's
     script += f"""
 if ! {{
-    cat header.vcf
+    cat {vcf_header}
     sort -m -s -t "$(printf '\\t')" -k2,2n {fifos} \\
-        | awk -v chrom={chrom} -v names={names} -v count_file=records.count -f collapse.awk
-}} | echtvar encode {output} config.json /dev/stdin 2> encode.log; then
+        | awk -v chrom={chrom} -v names={names} -v count_file=records.count -f {collapse_script}
+}} | echtvar encode {output} {config_file} /dev/stdin 2> encode.log; then
     cat encode.log >&2
     kill ${{pids}} 2> /dev/null || true
     echo "encoding {chrom} failed" >&2
@@ -282,22 +186,51 @@ def find_tables(directory: str) -> dict[str, str]:
     return {chrom: found[chrom] for chrom in CONTIG_LENGTHS if chrom in found}
 
 
-def main(snv_dir: str, indel_dir: str, output_dir: str, contigs: list[str], force: bool, echtvar_image: str) -> None:
+def transcribe(file_in: Path, file_out: Path, batch: hb.Batch) -> hb.ResourceFile:
+    """Write a file's contents to a temp dir, then localise as a ResourceFile."""
+    file_out.write_text(file_in.read_text())
+    return batch.read_input(file_out)
+
+
+def main(snv_dir: str, indel_dir: str, contigs: list[str], force: bool, echtvar_image: str) -> None:
     tables = {'snv': find_tables(snv_dir), 'indel': find_tables(indel_dir)}
     logging.info(f'{len(tables["snv"])} SNV and {len(tables["indel"])} indel tables')
 
-    with to_path(join(output_dir, 'echtvar_config.json')).open('w') as handle:
-        json.dump(ECHTVAR_CONFIG, handle, indent=2)
-
     batch = get_batch(name='SpliceAI2 echtvar encode')
+
+    # localise some files to a tmpdir
+    tmp_location = to_path(config_retrieve(['storage', 'common', 'tmp'])) / 'echtvar_tmp'
+
+    # get the location of this checked out script, to find its relative local files
+    this_dir = PathPath(__file__).resolve().parent
+
+    # generate resourceFiles of these scripts
+    collapse = transcribe(file_in=this_dir / 'collapse.awk', file_out=tmp_location / 'collapse.awk', batch=batch)
+    select = transcribe(file_in=this_dir / 'select.awk', file_out=tmp_location / 'select.awk', batch=batch)
+
+    tmp_config = tmp_location / 'echtvar_config.json'
+    with tmp_config.open('w') as handle:
+        json.dump(ECHTVAR_CONFIG, handle, indent=2)
+    config_local = batch.read_input(tmp_config)
+
+    # and a vcf header
+    vcf_header_tmp = tmp_location / 'vcf_header.txt'
+    with vcf_header_tmp.open('w') as handle:
+        for line in vcf_header_lines():
+            handle.write(line)
+    localised_header = batch.read_input(vcf_header_tmp)
+
+    # set the output_dir
+    pieces_output = to_path(config_retrieve(['storage', 'common', 'default'])) / 'references' / 'spliceai2' / 'echtvar' / 'contigs'
+
     jobs = 0
     for chrom in contigs:
         paths = {label: found[chrom] for label, found in tables.items() if chrom in found}
         if not paths:
             logging.warning(f'{chrom}: no table, skipping')
             continue
-        output = join(output_dir, f'{chrom}.zip')
-        if to_path(output).exists() and not force:
+        output = pieces_output / f'{chrom}.zip'
+        if output.exists() and not force:
             logging.info(f'{chrom}: {output} exists, skipping')
             continue
         logging.info(f'{chrom}: encoding {" + ".join(paths)}')
@@ -309,12 +242,13 @@ def main(snv_dir: str, indel_dir: str, output_dir: str, contigs: list[str], forc
         size = sum(to_path(path).stat().st_size for path in paths.values())
         job.storage(f'{size // 1024**3 + 15}Gi')
         localised = {label: shlex.quote(str(batch.read_input(path))) for label, path in paths.items()}
-        job.command(encode_command(chrom, localised, str(job.output)))
+        job.command(encode_command(chrom, localised, str(job.output), config_local, collapse, select, localised_header))
         batch.write_output(job.output, output)
         jobs += 1
 
     if jobs:
         batch.run(wait=False)
+
     else:
         logging.info('Nothing to encode')
 
@@ -324,11 +258,6 @@ if __name__ == '__main__':
     parser = ArgumentParser(description='Encode the SpliceAI2 precomputed scores with echtvar, one archive per contig')
     parser.add_argument('--snv_dir', default=join(SPLICEAI2_GRCH38, 'snv'), help='Directory of chrN.tsv.gz SNV tables')
     parser.add_argument('--indel_dir', default=join(SPLICEAI2_GRCH38, 'indel'), help='Same, for the indel tables')
-    parser.add_argument(
-        '--output_dir',
-        default=join(SPLICEAI2_GRCH38, 'echtvar'),
-        help='Directory to write chrN.zip and echtvar_config.json to',
-    )
     parser.add_argument(
         '--contigs',
         nargs='+',
@@ -340,4 +269,4 @@ if __name__ == '__main__':
     parser.add_argument('--force', action='store_true', help='Encode contigs whose archive already exists')
     parser.add_argument('--echtvar', default=ECHTVAR_IMAGE, help='Full URI of the Echtvar Docker image')
     args = parser.parse_args()
-    main(args.snv_dir, args.indel_dir, args.output_dir, args.contigs, args.force, args.echtvar)
+    main(args.snv_dir, args.indel_dir, args.contigs, args.force, args.echtvar)
