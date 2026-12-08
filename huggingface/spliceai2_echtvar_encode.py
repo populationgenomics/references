@@ -29,8 +29,9 @@ Things the encoding relies on, all checked in the job, which fails rather than g
 
 Merging the per-contig archives into one zip is a separate, later step.
 
-    analysis-runner --dataset common --access-level full --output-dir spliceai2_echtvar \\
-        --description 'SpliceAI2 echtvar encode' \\
+    analysis-runner --dataset common \\
+        --access-level full \\
+        --description 'SpliceAI2 echtvar encode' -o "" \\
         python3 huggingface/spliceai2_echtvar_encode.py [--contigs chr21 chrY]
 """
 
