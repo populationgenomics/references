@@ -27,12 +27,18 @@ Things the encoding relies on, all checked in the job, which fails rather than g
   ('.') instead of a number, both for those cells and for variants not in the archive.
 - Row count. The job fails unless echtvar reports as many variants as records were sent.
 
-Merging the per-contig archives into one zip is a separate, later step.
+A final job merges the per-contig archives, in contig order, into one genome-wide
+<output_dir>/../spliceai2.zip, plus a spliceai2.zip.sha256. merge_echtvar_archives.py copies
+the zip entries as bytes, without inflating them, so the result is the archive a single
+encode of every contig would have written, then checks every entry's CRC. The merge covers
+every contig with a table, not only --contigs, and runs when a contig was encoded in this
+batch, when the merged archive does not exist, or with --force. It is left out, with a
+warning, while any contig has neither an archive nor a job encoding it, and with --skip_merge.
 
     analysis-runner --dataset common \\
         --access-level full \\
         --description 'SpliceAI2 echtvar encode' -o "" \\
-        python3 huggingface/spliceai2_echtvar_encode.py [--contigs chr21 chrY]
+        python3 huggingface/spliceai2_echtvar_encode.py [--contigs chr21 chrY] [--skip_merge]
 """
 
 import json
@@ -99,6 +105,9 @@ ECHTVAR_CONFIG = [
     {'field': name, 'alias': name, 'multiplier': MULTIPLIER, 'zigzag': True, 'missing_value': MISSING_VALUE}
     for name in FIELDS.values()
 ]
+
+# the genome-wide archive, written next to the contigs/ directory of per-contig archives
+MERGED_NAME = 'spliceai2.zip'
 
 # a default value for the Echtvar Docker image
 ECHTVAR_IMAGE = 'australia-southeast1-docker.pkg.dev/cpg-common/images/echtvar:v0.2.4-1'
@@ -193,7 +202,57 @@ def transcribe(file_in: Path, file_out: Path, batch: hb.Batch) -> hb.ResourceFil
     return batch.read_input(file_out)
 
 
-def main(snv_dir: str, indel_dir: str, contigs: list[str], force: bool, echtvar_image: str) -> None:
+def merge_command(archives: list, merge_script, output: str, sha256: str) -> str:
+    """
+    The shell of the merge job: merge the per-contig archives in contig order, then write
+    the merged archive's SHA-256 in sha256sum format, under its published name.
+    """
+    inputs = ' '.join(shlex.quote(str(archive)) for archive in archives)
+    return f"""set -euo pipefail
+python3 {merge_script} --out {output} {inputs}
+digest=$(sha256sum < {output} | cut -d' ' -f1)
+printf '%s  %s\\n' "${{digest}}" {MERGED_NAME} > {sha256}
+"""
+
+
+def add_merge_job(
+    batch: hb.Batch,
+    archives: dict[str, hb.ResourceFile],
+    sizes: dict[str, int],
+    merge_script: hb.ResourceFile,
+    output: Path,
+) -> None:
+    """
+    Adds the job that merges the per-contig archives into one, and writes it and its
+    SHA-256 to `output` and `output`.sha256.
+
+    Args:
+        batch: the batch
+        archives: chrom -> that contig's archive in this batch, in contig order. An
+            encode job's output makes the merge wait for that job.
+        sizes: chrom -> an upper bound on the bytes of that contig's archive
+        merge_script: the localised merge_echtvar_archives.py
+        output: where the merged archive is written
+    """
+    job = batch.new_bash_job('SpliceAI2 echtvar merge', attributes={'tool': 'echtvar'})
+    # merge_echtvar_archives.py needs python3, which the echtvar image lacks
+    job.image(config_retrieve(['workflow', 'driver_image']))
+    job.cpu(2)
+    # the localised archives, and the merged copy of them
+    job.storage(f'{2 * sum(sizes.values()) // 1024**3 + 15}Gi')
+    job.command(merge_command(list(archives.values()), merge_script, str(job.archive), str(job.sha256)))
+    batch.write_output(job.archive, output)
+    batch.write_output(job.sha256, f'{output}.sha256')
+
+
+def main(
+    snv_dir: str,
+    indel_dir: str,
+    contigs: list[str],
+    force: bool,
+    echtvar_image: str,
+    skip_merge: bool,
+) -> None:
     tables = {'snv': find_tables(snv_dir), 'indel': find_tables(indel_dir)}
     logging.info(f'{len(tables["snv"])} SNV and {len(tables["indel"])} indel tables')
 
@@ -208,6 +267,11 @@ def main(snv_dir: str, indel_dir: str, contigs: list[str], force: bool, echtvar_
     # generate resourceFiles of these scripts
     collapse = transcribe(file_in=this_dir / 'collapse.awk', file_out=tmp_location / 'collapse.awk', batch=batch)
     select = transcribe(file_in=this_dir / 'select.awk', file_out=tmp_location / 'select.awk', batch=batch)
+    merge_script = transcribe(
+        file_in=this_dir / 'merge_echtvar_archives.py',
+        file_out=tmp_location / 'merge_echtvar_archives.py',
+        batch=batch,
+    )
 
     tmp_config = tmp_location / 'echtvar_config.json'
     with tmp_config.open('w') as handle:
@@ -222,9 +286,13 @@ def main(snv_dir: str, indel_dir: str, contigs: list[str], force: bool, echtvar_
     localised_header = batch.read_input(vcf_header_tmp)
 
     # set the output_dir
-    pieces_output = to_path(config_retrieve(['storage', 'common', 'default'])) / 'references' / 'spliceai2' / 'echtvar' / 'contigs'
+    echtvar_output = to_path(config_retrieve(['storage', 'common', 'default'])) / 'references' / 'spliceai2' / 'echtvar'
+    pieces_output = echtvar_output / 'contigs'
 
-    jobs = 0
+    # chrom -> the archive's encode job output, for the contigs encoded in this batch
+    encoded: dict[str, hb.ResourceFile] = {}
+    # chrom -> bytes of that contig's tables, which also bound the size of its archive
+    table_bytes: dict[str, int] = {}
     for chrom in contigs:
         paths = {label: found[chrom] for label, found in tables.items() if chrom in found}
         if not paths:
@@ -240,18 +308,47 @@ def main(snv_dir: str, indel_dir: str, contigs: list[str], force: bool, echtvar_
         job.image(echtvar_image)
         job.cpu(4)
         # the localised tables, and room for the archive
-        size = sum(to_path(path).stat().st_size for path in paths.values())
-        job.storage(f'{size // 1024**3 + 15}Gi')
+        table_bytes[chrom] = sum(to_path(path).stat().st_size for path in paths.values())
+        job.storage(f'{table_bytes[chrom] // 1024**3 + 15}Gi')
         localised = {label: shlex.quote(str(batch.read_input(path))) for label, path in paths.items()}
         job.command(encode_command(chrom, localised, str(job.output), config_local, collapse, select, localised_header))
         batch.write_output(job.output, output)
-        jobs += 1
+        encoded[chrom] = job.output
 
-    if jobs:
+    merged = echtvar_output / MERGED_NAME
+    merging = not skip_merge and bool(encoded or force or not merged.exists())
+    if merging:
+        # every contig with a table goes into the merged archive, whichever --contigs were given
+        archives: dict[str, hb.ResourceFile] = {}
+        sizes: dict[str, int] = {}
+        missing = []
+        for chrom in CONTIG_LENGTHS:
+            if not any(chrom in found for found in tables.values()):
+                continue
+            if chrom in encoded:
+                archives[chrom] = encoded[chrom]
+                sizes[chrom] = table_bytes[chrom]
+                continue
+            piece = pieces_output / f'{chrom}.zip'
+            if piece.exists():
+                archives[chrom] = batch.read_input(str(piece))
+                sizes[chrom] = piece.stat().st_size
+            else:
+                missing.append(chrom)
+        if missing:
+            logging.warning(f'Not merging: no archive of {", ".join(missing)}, and no job to encode it')
+            merging = False
+        else:
+            logging.info(f'Merging {len(archives)} contig archives into {merged}')
+            add_merge_job(batch, archives, sizes, merge_script, merged)
+    elif not skip_merge:
+        logging.info(f'{merged} exists and no contig was encoded, not merging')
+
+    if encoded or merging:
         batch.run(wait=False)
 
     else:
-        logging.info('Nothing to encode')
+        logging.info('Nothing to encode or merge')
 
 
 if __name__ == '__main__':
@@ -269,5 +366,6 @@ if __name__ == '__main__':
     )
     parser.add_argument('--force', action='store_true', help='Encode contigs whose archive already exists')
     parser.add_argument('--echtvar', default=ECHTVAR_IMAGE, help='Full URI of the Echtvar Docker image')
+    parser.add_argument('--skip_merge', action='store_true', help='Do not merge the contig archives into one')
     args = parser.parse_args()
-    main(args.snv_dir, args.indel_dir, args.contigs, args.force, args.echtvar)
+    main(args.snv_dir, args.indel_dir, args.contigs, args.force, args.echtvar, args.skip_merge)
