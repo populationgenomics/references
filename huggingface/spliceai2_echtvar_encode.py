@@ -93,8 +93,6 @@ FIELDS = {
     'donor_loss_delta_score_0': 'donor_loss',
     'acceptor_gain_delta_score_0': 'acceptor_gain',
     'acceptor_loss_delta_score_0': 'acceptor_loss',
-    'jxn_gain_delta_score_0': 'junction_gain',
-    'jxn_loss_delta_score_0': 'junction_loss',
 }
 
 MULTIPLIER = 100
