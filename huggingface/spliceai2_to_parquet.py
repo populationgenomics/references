@@ -11,7 +11,7 @@ order, so that DuckDB or pyarrow reads one row group to answer a position. For e
 variant and strand the files keep the delta score of each effect, the distance to the
 splice site, and the scores of the site with the reference and with the alternate allele.
 
-Output, in <bucket of the common dataset>/references/spliceai2/parquet/2.0_GRCh38/v1/:
+Output, in <bucket of the common dataset>/references/spliceai2/parquet/2.0_GRCh38/v2/:
 
     snv/chrN.parquet     one file per SNV table
     indel/chrN.parquet   one file per indel table
@@ -30,7 +30,9 @@ Rows and columns:
   effect are null if its delta score is below 0.05. The summary score is not stored,
   because it is the highest of the four delta scores.
 - Rows keep the order of the tables, which is by position. A row group holds about 20,000
-  rows and is compressed with zstd.
+  rows and is compressed with zstd. The files have no bloom filters, because a reader
+  finds the row group from the range of pos, and a filter on ref, alt or strand would
+  make it fetch one bloom filter per row group of the file.
 - genes.parquet has gene_id, chrom, gene_start, gene_end and strand from Illumina's table,
   and symbol and hgnc_id from the HGNC table in the references bucket (hgnc_labels). The
   join is on the Ensembl gene ID that HGNC records for a gene. Both columns are null for
@@ -120,12 +122,14 @@ HGNC_REFERENCE = 'hgnc_labels'
 PIP_PACKAGES = 'duckdb==2.0.0'
 
 # Increase it if the script writes other content from the same inputs. The manifest has it.
-RECIPE = 1
+RECIPE = 2
 RELEASE = '2.0'
 ASSEMBLY = 'GRCh38'
 GENE_SET = 'GENCODE v48'
 SCORE_CUTOFF = 0.05
 ROW_GROUP_ROWS = 20_000
+# The options of every Parquet file that DuckDB writes here.
+PARQUET_OPTIONS = 'FORMAT parquet, COMPRESSION zstd, WRITE_BLOOM_FILTER false'
 # About how much of a table's text is on the job's disk at one time.
 CHUNK_BYTES = 256 * 1024 * 1024
 MANIFEST_FILE_NAME = 'manifest.json'
@@ -482,7 +486,7 @@ def _conversion(
         f'FROM read_csv({_sql_string(str(chunk))}, '
         f"auto_detect = false, header = false, delim = '\\t', quote = '', escape = '', columns = {{{types}}})) "
         f'WHERE CASE {refusals} ELSE {kept} END) '
-        f'TO {_sql_string(str(part))} (FORMAT parquet, COMPRESSION zstd)'
+        f'TO {_sql_string(str(part))} ({PARQUET_OPTIONS})'
     )
 
 
@@ -560,7 +564,7 @@ def convert_scores(
                 f'COPY (SELECT {", ".join(SCORE_COLUMNS)} '
                 f'FROM read_parquet([{listed}], filename = true, file_row_number = true) '
                 f'ORDER BY filename, file_row_number) '
-                f'TO {_sql_string(str(built))} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {ROW_GROUP_ROWS})'
+                f'TO {_sql_string(str(built))} ({PARQUET_OPTIONS}, ROW_GROUP_SIZE {ROW_GROUP_ROWS})'
             )
             read.require(f'{kind}/{chromosome}.tsv.gz')
             ((twice,),) = engine.execute(
@@ -692,7 +696,7 @@ def write_genes(genes: pathlib.Path, hgnc: pathlib.Path, *, table: pathlib.Path,
             engine.execute(
                 f'COPY (SELECT * FROM read_json({_sql_string(str(records))}, '
                 f"format = 'newline_delimited', columns = {{{columns}}})) "
-                f'TO {_sql_string(str(out))} (FORMAT parquet, COMPRESSION zstd)'
+                f'TO {_sql_string(str(out))} ({PARQUET_OPTIONS})'
             )
             ((written,),) = engine.execute(f'SELECT count(*) FROM read_parquet({_sql_string(str(out))})').fetchall()
         if written != len(rows):
@@ -711,7 +715,8 @@ def _table_file(path: pathlib.Path, columns: Sequence[str]) -> dict[str, object]
     The manifest's entry for one Parquet file: its rows, its size and its MD5.
 
     Raises:
-        TransformError: if the file is missing, is not Parquet, or has other columns
+        TransformError: if the file is missing, is not Parquet, has other columns, or has a column chunk with
+            a bloom filter, which its metadata show as a bloom_filter_offset
     """
     import duckdb
 
@@ -722,10 +727,15 @@ def _table_file(path: pathlib.Path, columns: Sequence[str]) -> dict[str, object]
             relation = engine.execute(f'SELECT * FROM read_parquet({_sql_string(str(path))}) LIMIT 0')
             found = [column[0] for column in relation.description]
             ((rows,),) = engine.execute(f'SELECT count(*) FROM read_parquet({_sql_string(str(path))})').fetchall()
+            ((filtered,),) = engine.execute(
+                f'SELECT count(*) FROM parquet_metadata({_sql_string(str(path))}) WHERE bloom_filter_offset IS NOT NULL'
+            ).fetchall()
     except duckdb.Error as error:
         raise TransformError(f'{path}: not a Parquet file: {error}') from error
     if found != list(columns):
         raise TransformError(f'{path}: has the columns {found}, not {list(columns)}')
+    if filtered:
+        raise TransformError(f'{path}: {filtered:,} column chunks carry a bloom filter; write it again without')
     return {'rows': rows, 'size': path.stat().st_size, 'md5': _md5(path).hex()}
 
 
