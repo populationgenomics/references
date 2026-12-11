@@ -1259,16 +1259,22 @@ SOURCES = [
         ),
     ),
     Source(
-        # HPRC release 2 (v2.1) Minigraph-Cactus pangenome on GRCh38: vg giraffe's indexes for
-        # the allele-frequency-filtered graph (d46), as HPRC published them, about 53 GB. From
+        # HPRC release 2 (v2.1) Minigraph-Cactus pangenome on GRCh38, as HPRC published it. From
         # https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/
         # minigraph-cactus/v2.1/hprc-v2.1-mc-grch38/, staged in gs://cpg-common-test by
-        # reference_generating_scripts/stage_hprc_v2_1_grch38_d46.py (each copy checked against
-        # HPRC's ETag), because CI's curl copy can't finish files this size. The staged copies are
-        # deleted once main has all four, so `src` may no longer exist. HPRC built them with
-        # vg 1.70.0, and vg 1.76 and later refuse this distance index, so map with vg 1.70.0
-        # (cpg-common/images/vg:1.70.0). For the controlled pangenome-aware DeepVariant check the
-        # Google DeepVariant team asked for (cpg-methods-private).
+        # reference_generating_scripts/stage_hprc_v2_1_grch38.py (each copy checked against
+        # HPRC's ETag), because CI's curl copy can't finish files this size. Stage new files and
+        # wait for their checks before merging (the script's docstring has the order). The staged
+        # copies are deleted once main has them, so `src` may no longer exist.
+        # - d46_*: vg giraffe's indexes for the allele-frequency-filtered graph (d46), about 53 GB.
+        #   HPRC built them with vg 1.70.0, and vg 1.76 and later refuse this distance index, so
+        #   map with vg 1.70.0 (cpg-common/images/vg:1.70.0). For the controlled pangenome-aware
+        #   DeepVariant check the Google DeepVariant team asked for (cpg-methods-private).
+        # - vcf, vcf_tbi: the graph's VCF, about 6.7 GB, with every HPRC haplotype's alleles on
+        #   GRCh38. HPRC made it with vg deconstruct from the clip graph (the graph in
+        #   hprc_v2_1_grch38_deepvariant) and flattened it with vcfbub: top-level sites only, except
+        #   that a site whose reference allele is over 100 kb is replaced by the sites nested in it.
+        #   Used to work out which HPRC haplotypes haplotype sampling picks for our people.
         'hprc_v2_1_grch38',
         src='gs://cpg-common-test/references/hprc/v2.1/hprc-v2.1-mc-grch38',
         dst='hprc/v2.1/hprc-v2.1-mc-grch38',
@@ -1278,13 +1284,15 @@ SOURCES = [
             d46_dist='hprc-v2.1-mc-grch38.d46.dist',
             d46_min='hprc-v2.1-mc-grch38.d46.shortread.withzip.min',
             d46_zipcodes='hprc-v2.1-mc-grch38.d46.shortread.zipcodes',
+            vcf='hprc-v2.1-mc-grch38.vcf.gz',
+            vcf_tbi='hprc-v2.1-mc-grch38.vcf.gz.tbi',
         ),
     ),
     Source(
-        # The Google DeepVariant team's copy of the full HPRC v2.1 GRCh38 graph, with the
-        # syncmer haplotype index that pangenome-aware DeepVariant's friday_subsample reads to
-        # pick the 32 haplotypes closest to a sample (about 25 GB). The index is published only
-        # here. The bucket is public and not requester-pays.
+        # The Google DeepVariant team's copy of HPRC v2.1's GRCh38 clip graph (HPRC's default
+        # graph), with the syncmer haplotype index that pangenome-aware DeepVariant's
+        # friday_subsample reads to pick the 32 haplotypes closest to a sample (about 25 GB).
+        # The index is published only here. The bucket is public and not requester-pays.
         'hprc_v2_1_grch38_deepvariant',
         src='gs://deepvariant/pangenomes/hprc_v2.1',
         dst='hprc/v2.1/deepvariant',
