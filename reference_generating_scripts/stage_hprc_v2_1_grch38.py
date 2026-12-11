@@ -3,25 +3,36 @@ r"""Stage HPRC v2.1 GRCh38 graph files in gs://cpg-common-test, for the hprc_v2_
 The files come from HPRC's public S3 bucket, in two sets:
 
 - d46: the four giraffe index files of the allele-frequency-filtered (d46) graph, about 53 GB.
-- vcf: the graph's VCF, about 6.7 GB, with its index. It is vg deconstruct of the clip graph, the graph
-  in the hprc_v2_1_grch38_deepvariant source, so its variant IDs name that graph's nodes.
+- vcf: the graph's VCF, about 6.7 GB, with its index. HPRC made it with vg deconstruct from the clip
+  graph, the same graph as in the hprc_v2_1_grch38_deepvariant source. It holds every HPRC haplotype's
+  alleles on GRCh38.
 
 CI's curl copy loses its credentials after about an hour, too soon for files this size (PacBio BAMs,
 #126), so they are staged here and the source copies them bucket to bucket from test to main, as for the
 10x reference (#131, #132). The hprc_v2_1_grch38_deepvariant source needs no staging: CI copies it from
 gs://deepvariant.
 
-Run through analysis-runner as the common dataset at test access, from this repo, naming the set:
+Order, for a PR that adds files to the source:
 
-    analysis-runner --dataset common --access-level test --output-dir references \
-        --description 'Stage HPRC v2.1 GRCh38 VCF' \
-        python3 reference_generating_scripts/stage_hprc_v2_1_grch38.py vcf
+1. Push the PR's branch. Then, from that branch, run through analysis-runner as the common dataset at
+   test access (test access runs code that isn't on main yet), naming the set (d46 or vcf):
 
-The files land in output_path('hprc/v2.1/hprc-v2.1-mc-grch38'), that is
-gs://cpg-common-test/references/hprc/v2.1/hprc-v2.1-mc-grch38/. The analysis-runner job only reads the
-files' sizes and ETags, then submits a second batch, 'Stage HPRC v2.1 GRCh38 <set>', and exits; its log
-links to it. The staging is done when every 'check' job in that batch succeeds, each printing
-'... matches S3'.
+       analysis-runner --dataset common --access-level test --output-dir references \
+           --description 'Stage HPRC v2.1 GRCh38 VCF' \
+           python3 reference_generating_scripts/stage_hprc_v2_1_grch38.py vcf
+
+   The files land in output_path('hprc/v2.1/hprc-v2.1-mc-grch38'), that is
+   gs://cpg-common-test/references/hprc/v2.1/hprc-v2.1-mc-grch38/. The analysis-runner job only reads
+   the files' sizes and ETags, then submits a second batch, 'Stage HPRC v2.1 GRCh38 <set>', and exits;
+   its log links to it.
+2. Wait until every 'check' job in that batch succeeds, each printing '... matches S3'.
+3. Only then merge. CI runs on the push to main and copies each listed file that main lacks from the
+   test bucket. If a file isn't staged yet, the copy fails, and CI deploys no config for any source
+   until another push to main. Files already in main are skipped.
+4. Check main has the new files, then delete their staged copies (only those, by full name):
+
+       gcloud storage ls -l gs://cpg-common-main/references/hprc/v2.1/hprc-v2.1-mc-grch38/
+       gcloud storage rm gs://cpg-common-test/references/hprc/v2.1/hprc-v2.1-mc-grch38/<file>
 
 Each file is downloaded with the AWS CLI, without an AWS account, as HPRC documents, and checked
 against S3's size. Batch saves it to the test bucket, and a last job reads the copy back from there and
@@ -31,7 +42,8 @@ the md5 of the whole file as its ETag.
 
 A file already staged with the S3 size is not downloaded again, but is still checked. So a batch that
 stopped part way can be resubmitted as it is. If a check job fails, the copy is wrong: delete that file
-and resubmit. Otherwise a file with the right size is skipped again and fails its check again.
+(gcloud storage rm with its full gs://cpg-common-test path) and resubmit. Otherwise a file with the
+right size is skipped again and fails its check again.
 """
 
 from __future__ import annotations
@@ -77,6 +89,7 @@ PART_SIZE = 8 * 2**20
 STORAGE_OVERHEAD = 1.15
 MULTIPART_ETAG = re.compile(r'([0-9a-f]{32})-([1-9][0-9]*)')
 SINGLE_PART_ETAG = re.compile(r'[0-9a-f]{32}')
+SINGLE_PART_MAX = 5 * 2**30
 
 
 class S3Source(NamedTuple):
@@ -88,11 +101,17 @@ class S3Source(NamedTuple):
 
 def parse_etag(etag: str, size: int) -> str:
     """
-    The ETag without quotes, after checking it can be recomputed from a copy: either the md5 of a file
-    uploaded in one part, or a multipart ETag with 8 MiB parts.
+    The ETag without quotes, after checking its shape: an md5 for a file uploaded in one part, or a
+    multipart ETag with 8 MiB parts. A one-part ETag is the file's md5 unless S3 encrypted the file with
+    a KMS key; HPRC's files use S3's own encryption (AES256), so theirs is.
     """
     bare = etag.strip('"')
     if SINGLE_PART_ETAG.fullmatch(bare):
+        # One S3 upload holds at most 5 GiB, so a larger file's plain ETag can't be its md5.
+        if size > SINGLE_PART_MAX:
+            raise ValueError(
+                f'ETag {etag} has no part count, but {size} bytes is over one upload, so the copy cannot be checked'
+            )
         return bare
     match = MULTIPART_ETAG.fullmatch(bare)
     if match is None:

@@ -53,10 +53,15 @@ def test_parse_etag_accepts_a_single_part_etag() -> None:
     assert m.parse_etag(f'"{"a" * 32}"', 10) == 'a' * 32
 
 
-def test_parse_etag_refuses_anything_else() -> None:
-    for etag in ('"abc"', f'"{"g" * 32}"', f'"{"0" * 32}-0"'):
-        with pytest.raises(ValueError, match='neither an md5 nor a multipart ETag'):
-            m.parse_etag(etag, 10)
+@pytest.mark.parametrize('etag', ['"abc"', f'"{"g" * 32}"', f'"{"0" * 32}-0"'])
+def test_parse_etag_refuses_anything_else(etag: str) -> None:
+    with pytest.raises(ValueError, match='neither an md5 nor a multipart ETag'):
+        m.parse_etag(etag, 10)
+
+
+def test_parse_etag_refuses_a_single_part_etag_over_one_upload() -> None:
+    with pytest.raises(ValueError, match='over one upload'):
+        m.parse_etag(f'"{"a" * 32}"', m.SINGLE_PART_MAX + 1)
 
 
 def test_etag_of_a_single_part_file_is_its_md5() -> None:
