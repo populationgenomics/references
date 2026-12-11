@@ -1,10 +1,10 @@
 """
-Tests for the ETag checks of stage_hprc_v2_1_grch38_d46.py.
+Tests for the ETag checks of stage_hprc_v2_1_grch38.py.
 
 From the repo root:
 
     uv run --no-project --with pytest --with cpg-utils --with google-cloud-storage --with hail \
-        pytest reference_generating_scripts/test_stage_hprc_v2_1_grch38_d46.py
+        pytest reference_generating_scripts/test_stage_hprc_v2_1_grch38.py
 """
 
 import hashlib
@@ -13,7 +13,7 @@ import random
 
 import pytest
 
-import stage_hprc_v2_1_grch38_d46 as m
+import stage_hprc_v2_1_grch38 as m
 
 
 class TrickleStream(io.BytesIO):
@@ -42,20 +42,38 @@ def test_multipart_etag_is_md5_of_part_digests_then_part_count() -> None:
     assert m.multipart_etag(iter(parts)) == expected
 
 
-def test_parse_multipart_etag_strips_quotes_and_checks_the_part_count() -> None:
+def test_parse_etag_strips_quotes_and_checks_the_part_count() -> None:
     size = 3 * m.PART_SIZE + 1
-    assert m.parse_multipart_etag(f'"{"0" * 32}-4"', size) == f'{"0" * 32}-4'
+    assert m.parse_etag(f'"{"0" * 32}-4"', size) == f'{"0" * 32}-4'
     with pytest.raises(ValueError, match='has 3 parts'):
-        m.parse_multipart_etag(f'"{"0" * 32}-3"', size)
+        m.parse_etag(f'"{"0" * 32}-3"', size)
 
 
-def test_parse_multipart_etag_refuses_a_single_part_etag() -> None:
-    with pytest.raises(ValueError, match='not a multipart ETag'):
-        m.parse_multipart_etag(f'"{"0" * 32}"', 10)
+def test_parse_etag_accepts_a_single_part_etag() -> None:
+    assert m.parse_etag(f'"{"a" * 32}"', 10) == 'a' * 32
+
+
+def test_parse_etag_refuses_anything_else() -> None:
+    for etag in ('"abc"', f'"{"g" * 32}"', f'"{"0" * 32}-0"'):
+        with pytest.raises(ValueError, match='neither an md5 nor a multipart ETag'):
+            m.parse_etag(etag, 10)
+
+
+def test_etag_of_a_single_part_file_is_its_md5() -> None:
+    data = random.Random(2).randbytes(3 * m.PART_SIZE + 5)  # noqa: S311 (test data, not security)
+    expected = hashlib.md5(data, usedforsecurity=False).hexdigest()
+    assert m.etag_of(io.BytesIO(data), expected) == expected
+
+
+def test_etag_of_a_multipart_file_uses_8_mib_parts() -> None:
+    data = random.Random(3).randbytes(2 * m.PART_SIZE + 5)  # noqa: S311 (test data, not security)
+    expected = m.multipart_etag(iter([data[: m.PART_SIZE], data[m.PART_SIZE : 2 * m.PART_SIZE], data[2 * m.PART_SIZE :]]))
+    assert expected.endswith('-3')
+    assert m.etag_of(io.BytesIO(data), expected) == expected
 
 
 def test_s3_key_from_a_path_style_url() -> None:
-    assert m.s3_key(f'{m.S3_BASE}/{m.S3_FILES[0]}') == (
+    assert m.s3_key(f'{m.S3_BASE}/{m.FILE_SETS["d46"][0]}') == (
         's3://human-pangenomics/pangenomes/freeze/release2/minigraph-cactus/v2.1/hprc-v2.1-mc-grch38/'
         'hprc-v2.1-mc-grch38.d46.gbz'
     )
