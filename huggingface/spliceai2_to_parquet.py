@@ -8,10 +8,11 @@ no indel table for chrY), and a table of the scored genes, protein_coding_genes.
 47 score tables are 348 GB of BGZF text with 84 columns and no index. This script writes
 the rows and columns that a look-up of one variant needs, as Parquet files in position
 order, so that DuckDB or pyarrow reads one row group to answer a position. For each
-variant and strand the files keep the delta score of each effect, the distance to the
-splice site, and the scores of the site with the reference and with the alternate allele.
+variant and strand the files keep the three strongest sites of each effect, as the tables
+have them: the delta score, the scores of the site with the reference and with the
+alternate allele, and the distance to the site.
 
-Output, in <bucket of the common dataset>/references/spliceai2/parquet/2.0_GRCh38/v2/:
+Output, in <bucket of the common dataset>/references/spliceai2/parquet/2.0_GRCh38/v3/:
 
     snv/chrN.parquet     one file per SNV table
     indel/chrN.parquet   one file per indel table
@@ -22,13 +23,17 @@ Rows and columns:
 
 - An SNV row is kept if spliceai2_summary_score is 0.05 or more, which is Illumina's
   cutoff for its own filtered set. Inside a gene interval, on the strand of that gene, an
-  SNV without a row has all four delta scores below 0.05.
+  SNV without a row has every delta score below 0.05.
 - Every indel row is kept. An indel without a row is not in Illumina's set.
-- The columns are chrom, pos, ref, alt and strand, then for each of donor_gain,
-  donor_loss, acceptor_gain and acceptor_loss the delta_score, dist, ref_score and
-  alt_score of the strongest site (the _0 columns of the tables). The four values of an
-  effect are null if its delta score is below 0.05. The summary score is not stored,
-  because it is the highest of the four delta scores.
+- The columns are chrom, pos, ref, alt and strand, then the 48 site columns of the
+  tables, with their names and in their order: for each of donor_gain, donor_loss,
+  acceptor_gain and acceptor_loss the columns <effect>_delta_score_0, _1 and _2, then
+  <effect>_ref_score_0 to _2, <effect>_alt_score_0 to _2 and <effect>_dist_0 to _2. Rank
+  0 is the strongest site of the effect. The four values of a site are null if its delta
+  score is below 0.05. The delta scores of an effect do not increase with the rank, so
+  after a null rank the higher ranks are null too. The summary score is not stored,
+  because it is the highest of the four delta scores of rank 0. The junction columns
+  (jxn_gain, jxn_loss) are not kept.
 - Rows keep the order of the tables, which is by position. A row group holds about 20,000
   rows and is compressed with zstd. The files have no bloom filters, because a reader
   finds the row group from the range of pos, and a filter on ref, alt or strand would
@@ -41,9 +46,10 @@ Rows and columns:
 A job stops, and writes no file, if its input is not what the script expects: the header
 does not have exactly the 84 columns, a row is on another chromosome, a position is not a
 whole number of 1 or more or is lower than the position before it, the summary score is
-not the highest of the four strongest delta scores, a score is not from 0 to 1, a distance
-is not a whole number, a score of 0.05 or more has no distance or site score, or two kept
-rows are the same variant on the same strand. A job also compares the size and the
+not the highest of the four delta scores of rank 0, a score is not from 0 to 1, an effect
+lacks a delta score or its delta scores increase with the rank, a distance is not a whole
+number, a score of 0.05 or more has no distance or site score, or two kept rows are the
+same variant on the same strand. A job also compares the size and the
 checksum of the bytes it read with those of the object in the bucket.
 
 Run through analysis-runner, the script starts one Hail Batch job per table:
@@ -122,7 +128,7 @@ HGNC_REFERENCE = 'hgnc_labels'
 PIP_PACKAGES = 'duckdb==2.0.0'
 
 # Increase it if the script writes other content from the same inputs. The manifest has it.
-RECIPE = 2
+RECIPE = 3
 RELEASE = '2.0'
 ASSEMBLY = 'GRCh38'
 GENE_SET = 'GENCODE v48'
@@ -147,9 +153,15 @@ KINDS = {
 VARIANT_COLUMNS = ('chrom', 'pos', 'ref', 'alt', 'strand')
 STRANDS = ('+', '-')
 EFFECTS = ('donor_gain', 'donor_loss', 'acceptor_gain', 'acceptor_loss')
-# The fields of an effect in the order the Parquet files have them, each with its DuckDB type.
-EFFECT_FIELDS = {'delta_score': 'DOUBLE', 'dist': 'INTEGER', 'ref_score': 'DOUBLE', 'alt_score': 'DOUBLE'}
-SCORE_COLUMNS = (*VARIANT_COLUMNS, *(f'{effect}_{field}' for effect in EFFECTS for field in EFFECT_FIELDS))
+# The fields of a site in the order of Illumina's columns, each with its DuckDB type in the Parquet files.
+EFFECT_FIELDS = {'delta_score': 'DOUBLE', 'ref_score': 'DOUBLE', 'alt_score': 'DOUBLE', 'dist': 'INTEGER'}
+# Illumina keeps the three strongest sites of each effect, rank 0 the strongest.
+RANKS = (0, 1, 2)
+# The columns of the score files: Illumina's names for the kept columns, in the order of its tables.
+SCORE_COLUMNS = (
+    *VARIANT_COLUMNS,
+    *(f'{effect}_{field}_{rank}' for effect in EFFECTS for field in EFFECT_FIELDS for rank in RANKS),
+)
 GENE_COLUMNS = {
     'gene_id': 'VARCHAR',
     'chrom': 'VARCHAR',
@@ -170,19 +182,16 @@ _DIGESTS = {'md5': re.compile('[0-9a-f]{32}'), 'crc32c': re.compile('[0-9a-f]{8}
 # The metadata key of an uploaded Parquet file that holds the identities of the inputs it was made from.
 _MADE_FROM = 'made-from'
 
-# The columns of a score table are named <effect>_<field>_<rank>. Illumina keeps the three strongest sites of
-# each effect, rank 0 the strongest, for the four site effects and for two junction effects that are not kept.
-_RANKS = 3
+# The 84 columns of a score table: the kept ones, the columns of two junction effects, and the summary.
 _SUMMARY = 'spliceai2_summary_score'
 _SOURCE_COLUMNS = frozenset(
     {
-        *VARIANT_COLUMNS,
-        *(f'{effect}_{field}_{rank}' for effect in EFFECTS for field in EFFECT_FIELDS for rank in range(_RANKS)),
+        *SCORE_COLUMNS,
         *(
             f'{effect}_{field}_{rank}'
             for effect in ('jxn_gain', 'jxn_loss')
             for field in ('delta_score', 'ref_score', 'alt_score', 'donor_dist', 'acceptor_dist')
-            for rank in range(_RANKS)
+            for rank in RANKS
         ),
         _SUMMARY,
     }
@@ -191,7 +200,13 @@ _SOURCE_COLUMNS = frozenset(
 # too, so that one that is not a whole number is refused and not rounded.
 _SOURCE_TYPES = {
     _SUMMARY: 'DOUBLE',
-    **{f'{effect}_{field}_0': 'DOUBLE' for effect in EFFECTS for field in EFFECT_FIELDS if field != 'dist'},
+    **{
+        f'{effect}_{field}_{rank}': 'DOUBLE'
+        for effect in EFFECTS
+        for field in EFFECT_FIELDS
+        for rank in RANKS
+        if field != 'dist'
+    },
 }
 _GZIP = 31
 _READ_BYTES = 1024 * 1024
@@ -430,21 +445,26 @@ def _conversion(
     """
     cutoff = f'{SCORE_CUTOFF!r}::DOUBLE'
     types = ', '.join(f'{_sql_string(name)}: {_sql_string(_SOURCE_TYPES.get(name, "VARCHAR"))}' for name in columns)
-    deltas = [f'{effect}_delta_score_0' for effect in EFFECTS]
-    dists = [f'{effect}_dist_0' for effect in EFFECTS]
+    sites = [(effect, rank) for effect in EFFECTS for rank in RANKS]
+    strongest = [f'{effect}_delta_score_0' for effect in EFFECTS]
     strands = ', '.join(_sql_string(strand) for strand in STRANDS)
     incomplete = ' OR '.join(
-        f'({effect}_delta_score_0 >= {cutoff} AND ('
-        + ' OR '.join(f'{effect}_{field}_0 IS NULL' for field in EFFECT_FIELDS if field != 'delta_score')
+        f'({effect}_delta_score_{rank} >= {cutoff} AND ('
+        + ' OR '.join(f'{effect}_{field}_{rank} IS NULL' for field in EFFECT_FIELDS if field != 'delta_score')
         + '))'
-        for effect in EFFECTS
+        for effect, rank in sites
     )
     # NaN sorts above every number in DuckDB, so `> 1` is true of it too.
     improbable = ' OR '.join(
-        f'{effect}_{field}_0 < 0 OR {effect}_{field}_0 > 1'
-        for effect in EFFECTS
+        f'{effect}_{field}_{rank} < 0 OR {effect}_{field}_{rank} > 1'
+        for effect, rank in sites
         for field in EFFECT_FIELDS
         if field != 'dist'
+    )
+    # The cut relies on the order: a site below the cutoff is null, and so are the sites of the ranks after it.
+    unordered = ' OR '.join(
+        [f'{effect}_delta_score_{rank} IS NULL' for effect, rank in sites]
+        + [f'{effect}_delta_score_{rank} > {effect}_delta_score_{rank - 1}' for effect, rank in sites if rank]
     )
     checks = (
         (f'chrom IS DISTINCT FROM {_sql_string(chromosome)}', f'a row is not on {chromosome}'),
@@ -455,13 +475,16 @@ def _conversion(
         ),
         ('pos < previous_pos', 'a position is lower than the one before it'),
         (
-            ' OR '.join(f'{delta} IS NULL' for delta in deltas)
-            + f' OR {_SUMMARY} IS DISTINCT FROM greatest({", ".join(deltas)})',
+            ' OR '.join(f'{delta} IS NULL' for delta in strongest)
+            + f' OR {_SUMMARY} IS DISTINCT FROM greatest({", ".join(strongest)})',
             'the summary score is not the highest of the four strongest delta scores',
         ),
         (improbable, 'a score is not from 0 to 1'),
+        (unordered, 'an effect lacks a delta score, or its delta scores increase with the rank'),
         (
-            ' OR '.join(f"NOT regexp_full_match({dist}, '-?[0-9]+(\\.0+)?')" for dist in dists),
+            ' OR '.join(
+                f"NOT regexp_full_match({effect}_dist_{rank}, '-?[0-9]+(\\.0+)?')" for effect, rank in sites
+            ),
             'a distance is not a whole number',
         ),
         (incomplete, 'a score at or above the cutoff lacks its distance or a usage score'),
@@ -472,20 +495,23 @@ def _conversion(
     )
     kept = f'{_SUMMARY} >= {cutoff}' if kind == 'snv' else 'true'
     stored = {'dist': 'CAST(CAST({} AS DOUBLE) AS INTEGER)'}
+    # A written column has the name of its source column, so the source columns are named with their table.
+    variant = ', '.join(f'source.{column}' for column in VARIANT_COLUMNS)
     effects = ', '.join(
-        f'CASE WHEN {effect}_delta_score_0 >= {cutoff} THEN {stored.get(field, "{}").format(f"{effect}_{field}_0")} '
-        f'END AS {effect}_{field}'
+        f'CASE WHEN source.{effect}_delta_score_{rank} >= {cutoff} '
+        f'THEN {stored.get(field, "{}").format(f"source.{effect}_{field}_{rank}")} END AS {effect}_{field}_{rank}'
         for effect in EFFECTS
         for field in EFFECT_FIELDS
+        for rank in RANKS
     )
     previous = 'NULL' if before is None else str(before)
     return (
-        f'COPY (SELECT {", ".join(VARIANT_COLUMNS)}, {effects} '
-        'FROM (SELECT * EXCLUDE (pos), pos AS pos_text, TRY_CAST(pos AS INTEGER) AS pos, '
+        f'COPY (SELECT {variant}, {effects} '
+        'FROM (SELECT * FROM (SELECT * EXCLUDE (pos), pos AS pos_text, TRY_CAST(pos AS INTEGER) AS pos, '
         f'lag(TRY_CAST(pos AS INTEGER), 1, {previous}) OVER () AS previous_pos '
         f'FROM read_csv({_sql_string(str(chunk))}, '
         f"auto_detect = false, header = false, delim = '\\t', quote = '', escape = '', columns = {{{types}}})) "
-        f'WHERE CASE {refusals} ELSE {kept} END) '
+        f'WHERE CASE {refusals} ELSE {kept} END) AS source) '
         f'TO {_sql_string(str(part))} ({PARQUET_OPTIONS})'
     )
 
