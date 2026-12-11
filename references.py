@@ -1291,8 +1291,8 @@ SOURCES = [
     Source(
         # The Google DeepVariant team's copy of HPRC v2.1's GRCh38 clip graph (HPRC's default
         # graph), with the syncmer haplotype index that pangenome-aware DeepVariant's
-        # friday_subsample reads to pick the 32 haplotypes closest to a sample (about 25 GB). The index is published only
-        # here. The bucket is public and not requester-pays.
+        # friday_subsample reads to pick the 32 haplotypes closest to a sample (about 25 GB).
+        # The index is published only here. The bucket is public and not requester-pays.
         'hprc_v2_1_grch38_deepvariant',
         src='gs://deepvariant/pangenomes/hprc_v2.1',
         dst='hprc/v2.1/deepvariant',
